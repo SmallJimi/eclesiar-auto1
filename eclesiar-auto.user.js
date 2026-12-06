@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.19
+// @version      0.5.20
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.19';
+  var VERSION = '0.5.20';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2306,7 +2306,18 @@ function buildPurchaseRows(input) {
           log('info', 'QUEST', '战役自动做动作：' + (cfg.ui.questActions ? '开' : '关'));
           return;
         }
-        if (k === 'promo') {
+        if (k === 'priority') {
+        var pm = String(t.value || '');
+        var pmv = /任务/.test(pm) ? 'quest' : (/性价比/.test(pm) ? 'auto' : 'train');
+        cfg.ui = cfg.ui || {};
+        cfg.ui.priority = pmv;
+        try { if (cfg.p1 && cfg.p1.bread) cfg.p1.bread.priority = pm; } catch (e) { }   // 存显示名，下拉框才能回显
+        saveCfg();
+        log('info', '面板', '运行优先级：' + pm + '（' + pmv + '）');
+        render();
+        return;
+      }
+      if (k === 'promo') {
         cfg.p1.bread.promo = promoParse(String(t.value || '')).join(',');
         saveCfg();
         log('info', '兑换码', '已记下 ' + promoParse(String(t.value || '')).length + ' 个码，点「领兑换码」去领');
@@ -2687,6 +2698,7 @@ function buildPurchaseRows(input) {
     { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '留空＝有多少金币用多少（默认）；填 0＝这一轮完全不用金币；填数字＝这一轮最多花这么多金币。市场挂单按当地币结算，脚本会自动把金币换成当地币（括号里的黄色数字是当前 Gold 余额）' },
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
+    { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '任务优先': '任务优先（先做任务再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线，任务与战役排在后面；任务优先适合「今天任务快到期」；按性价比只在净收益为正时才先做任务' },
     { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量；到点自动排 20 分钟后续跑）' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
@@ -6150,6 +6162,38 @@ function buildPurchaseRows(input) {
         }
       }
       var stopped = null;
+      // 2026-12-06 Human：运行优先级（cfg.ui.priority）。
+      // train（默认）= 训练绝对优先：先把体力练光，任务/战役在收尾做；
+      // quest        = 任务优先：开跑前先把「领奖 + 每日任务 + 战役买武器」这类动作做掉，再练；
+      // auto         = 按性价比：只做算得出正收益的战役格，其余时间全留给训练。
+      var prioRaw = (cfg.p1 && cfg.p1.bread && cfg.p1.bread.priority) || '';
+      var prioMode = /任务/.test(prioRaw) ? 'quest' : (/性价比/.test(prioRaw) ? 'auto' : (/训练/.test(prioRaw) ? 'train' : ((cfg.ui && cfg.ui.priority) || 'train')));
+      AUTO.questPrefetched = false;
+      if (prioMode !== 'train' && !(cfg.ui && cfg.ui.questAuto === false)) {
+        try {
+          if (!(cfg.ui && cfg.ui.dailyAuto === false)) await dailyScan(true);
+        } catch (e) { }
+        try {
+          if (cfg.ui && cfg.ui.questActions === true && !AUTO.questActed) {
+            var allowPrio = true;
+            if (prioMode === 'auto') {
+              allowPrio = false;
+              var qw0 = (state.quests && state.quests.worth) || [];
+              for (var qw1 = 0; qw1 < qw0.length; qw1++) { if (Number(qw0[qw1].net) > 0) { allowPrio = true; break; } }
+            }
+            if (allowPrio) {
+              var qbP = await questBuyByType('BUY_WEAPON');
+              AUTO.questActed = true;
+              if (qbP && qbP.ok && qbP.bought > 0) log('ok', 'QUEST', '先做任务：战役#' + qbP.quest.id + ' 买到 ' + qbP.bought + ' 件（花 ' + fmtNum(qbP.spent) + ' 本币）');
+              else log('info', 'QUEST', '先做任务：战役这轮没动作（' + ((qbP && qbP.code) || '?') + '）');
+            } else {
+              log('info', 'QUEST', '按性价比：没有正收益的战役格，这轮全留给训练');
+            }
+          }
+        } catch (e) { }
+        AUTO.questPrefetched = true;
+        log('info', 'AUTO', '优先级：' + (prioMode === 'quest' ? '任务优先（先把任务做掉再练）' : '按性价比（只做正收益的格子，其余全练级）'));
+      }
       for (var round = 0; round < AUTO.MAX_ROUNDS; round++) {
         var bars = autoBars(gu);
         if (!bars) return autoStop('E_NO_ENERGY_BARS', 'getuser 回包缺 energy_bars');
