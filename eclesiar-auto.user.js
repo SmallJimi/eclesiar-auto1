@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.7
+// @version      0.4.8
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.7';
+  var VERSION = '0.4.8';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2171,6 +2171,9 @@ function buildPurchaseRows(input) {
       else if (act === 'foldQuest') {
         cfg.ui = cfg.ui || {}; cfg.ui.openQuest = (cfg.ui.openQuest === false); saveCfg(); renderSafe();
       }
+      else if (act === 'foldDaily') {
+        cfg.ui = cfg.ui || {}; cfg.ui.openDaily = !cfg.ui.openDaily; saveCfg(); renderBreadSafe();
+      }
       else if (act === 'updateCheck') {
         log('info', '更新', '手动检查更新…');
         checkUpdateNow(true).then(function () { renderBreadSafe(); }).catch(function () { renderBreadSafe(); });
@@ -2203,7 +2206,7 @@ function buildPurchaseRows(input) {
         cfg.ui = cfg.ui || {};
         cfg.ui.questAuto = (t.checked === true);
         saveCfg();
-        log('info', '任务', cfg.ui.questAuto ? '任务开关打开：自动扫任务、自动领已完成、按走法列入队列' : '任务开关关闭：不扫不领不做');
+        log('info', '战役', cfg.ui.questAuto ? '任务开关打开：自动扫任务、自动领已完成、按走法列入队列' : '任务开关关闭：不扫不领不做');
         if (cfg.ui.questAuto) { questScan(false).catch(function () {}); }
         else { state.quests = null; }
         renderSafe();
@@ -2214,7 +2217,7 @@ function buildPurchaseRows(input) {
         cfg.ui = cfg.ui || {};
         cfg.ui.questMode = (t.value === 'all') ? 'all' : 'calc';
         saveCfg();
-        log('info', '任务', '任务走法 → ' + (cfg.ui.questMode === 'all' ? '全走任务（按线顺序都做）' : '按脚本计算（只做性价比高的）'));
+        log('info', '战役', '任务走法 → ' + (cfg.ui.questMode === 'all' ? '全走任务（按线顺序都做）' : '按脚本计算（只做性价比高的）'));
         if (state.quests && state.quests.ok) { questScan(false).catch(function () {}); }
         renderSafe();
         return;
@@ -2359,7 +2362,7 @@ function buildPurchaseRows(input) {
     // 2026-12-06 真机样本纠正了口径：市场挂单是**本地币**（PLN，currency 17），买 20 个 Q1 的回执是
     // currencyUsedId:17 / currencyUsed:1.7 —— Gold（wallet 1）是另一个口袋，不会被市场价格直接扣。
     // 所以这一格填的是「买面包与机票最多允许我花多少本地币」，Gold 余额只做展示（黄字括号里那个数）。
-    { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '市场买面包/机票的上限，按本地币结算（真机：Q1 0.085 PLN/个，20 个花 1.7 PLN）；括号里的黄色数字是 Gold 余额' },
+    { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '留空＝有多少金币用多少（默认）；填 0＝这一轮完全不用金币；填数字＝这一轮最多花这么多金币。市场挂单按当地币结算，脚本会自动把金币换成当地币（括号里的黄色数字是当前 Gold 余额）' },
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
@@ -2658,7 +2661,12 @@ function buildPurchaseRows(input) {
           });
         }
       }
-      var claimable = rows.filter(function (x) { return x.done && !x.claimed && x.unlocked; });
+      // 2026-12-06 Human：领过之后面板还挂「待领」——服务端对每日任务一直回 reward_claimed:false，
+      // 光看服务端字段永远刷不掉。所以本地台账（今天试领成功过的 id）必须参与「待领」判定。
+      var qcKey = 'ecl:v1:qc:' + new Date().toISOString().slice(0, 10);
+      var qcDone = [];
+      try { qcDone = JSON.parse(localStorage.getItem(qcKey) || '[]') || []; } catch (e) { qcDone = []; }
+      var claimable = rows.filter(function (x) { return x.done && !x.claimed && x.unlocked && qcDone.indexOf(String(x.id)) < 0; });
       var goldEach = await energyPerGoldUnit((state.snapshot && state.snapshot.countryId) || 18, 17);
       // 奖励估值：食物按 item 2 的金币价 × 数量；金币直接计；其它只记描述
       var gp = goldEach ? null : null;
@@ -2765,15 +2773,13 @@ function buildPurchaseRows(input) {
       state.quests = { ok: true, at: Date.now(), rows: rows, claimable: claimable.length, worth: worthRows, paths: pathsInfo,
         next: nextSteps, nextAll: nextAll, skipped: skippedList, mode: qMode,
         skippedPolitical: skippedPolitical, travelGold: travelGold, claimed: 0 };
-      log('info', '任务', '扫到 ' + rows.length + ' 个任务：可领 ' + claimable.length + ' 个（已完成未领）');
+      log('info', '战役', '扫到 ' + rows.length + ' 个任务：可领 ' + claimable.length + ' 个（已完成未领）');
       if (claimWorthy && worthRows.length) {
         var okN = 0;
         // 2026-12-06：一天之内同一个 quest 只试领一次（服务端会一直回 reward_claimed:false，重复 POST 无意义）
-        var qcKey = 'ecl:v1:qc:' + new Date().toISOString().slice(0, 10);
-        var qcDone = [];
-        try { qcDone = JSON.parse(localStorage.getItem(qcKey) || '[]') || []; } catch (e) { qcDone = []; }
+        //   qcKey/qcDone 已在上面「算待领」时读过，这里直接复用（同一份台账，别再读两遍）
         for (var wi = 0; wi < worthRows.length; wi++) {
-          if (qcDone.indexOf(String(worthRows[wi].id)) >= 0) { log('info', '任务', '今天已经试领过 quest ' + worthRows[wi].id + '，不再重复发请求'); continue; }
+          if (qcDone.indexOf(String(worthRows[wi].id)) >= 0) { log('info', '战役', '今天已经试领过 quest ' + worthRows[wi].id + '，不再重复发请求'); continue; }
           try {
             await ensureActivity();
             var cr = await rawFetch(API + '/quests/claim-reward', {
@@ -2787,20 +2793,25 @@ function buildPurchaseRows(input) {
               okN++;
               qcDone.push(String(worthRows[wi].id));
               try { localStorage.setItem(qcKey, JSON.stringify(qcDone)); } catch (e) { }
-              log('ok', '任务', '领到：' + worthRows[wi].name + '（' + (worthRows[wi].note || '') + '）');
+              log('ok', '战役', '领到：' + worthRows[wi].name + '（' + (worthRows[wi].note || '') + '）');
             }
-            else log('warn', '任务', '领奖被拒 quest ' + worthRows[wi].id + '：' + (cj && cj.description));
-          } catch (e) { log('warn', '任务', '领奖异常 quest ' + worthRows[wi].id + '：' + ((e && e.message) || e)); }
+            else log('warn', '战役', '领奖被拒 quest ' + worthRows[wi].id + '：' + (cj && cj.description));
+          } catch (e) { log('warn', '战役', '领奖异常 quest ' + worthRows[wi].id + '：' + ((e && e.message) || e)); }
         }
         state.quests.claimed = okN;
-        log('info', '任务', '本轮领奖 ' + okN + '/' + worthRows.length);
+        // 领成功就立刻把这几条从「待领」里摘掉，面板当轮就干净了
+        if (okN > 0) {
+          state.quests.worth = worthRows.filter(function (w) { return qcDone.indexOf(String(w.id)) < 0; });
+          state.quests.claimable = state.quests.worth.length;
+        }
+        log('info', '战役', '本轮领奖 ' + okN + '/' + worthRows.length);
       }
       scheduleRender();
       state.questScanning = false;
       return state.quests;
     } catch (e) {
       state.quests = { ok: false, err: (e && e.message) || String(e), at: Date.now() };
-      log('warn', '任务', '扫任务失败：' + ((e && e.message) || e));
+      log('warn', '战役', '扫任务失败：' + ((e && e.message) || e));
       state.questScanning = false;
       return state.quests;
     }
@@ -2862,18 +2873,19 @@ function buildPurchaseRows(input) {
   function dailyHtml() {
     var d = state.daily;
     var auto = !(cfg.ui && cfg.ui.dailyAuto === false);   // 默认打钩：Human 要求默认做
+    var open = !!(cfg.ui && cfg.ui.openDaily);            // 2026-12-06 Human：每日任务也可折叠，默认收起
     var sw = '<input type="checkbox" data-dqauto="1"' + (auto ? ' checked' : '') + ' style="margin-left:auto" title="勾上=脚本照做；取消=只看不做">';
-    if (!d) {
-      return '<div class="ecl-row"><span class="k">每日任务</span><span class="v ecl-sub">'
-        + (state.dailyScanning ? '正在读进度…' : '还没读') + sw + '</span></div>';
+    // 折叠头：箭头在最左、标题用 .v（白色，跟上面几块一致）
+    function dHead(sub) {
+      return '<div class="ecl-row" data-act="foldDaily" style="cursor:pointer"><span class="v">'
+        + (open ? '▾ ' : '▸ ') + '每日任务<span class="ecl-sub">' + (open ? ' · ' : '（') + sub
+        + (open ? '' : '）') + '</span></span>' + sw + '</div>';
     }
-    if (d.code === 'E_DAILY_FAIL' || d.code === 'E_DAILY_EMPTY') {
-      return '<div class="ecl-row"><span class="k">每日任务</span><span class="v ecl-sub">读取失败（' + esc(d.code) + '）' + sw + '</span></div>';
-    }
+    if (!d) return dHead(state.dailyScanning ? '正在读进度…' : '还没读');
+    if (d.code === 'E_DAILY_FAIL' || d.code === 'E_DAILY_EMPTY') return dHead('读取失败，' + esc(d.code));
     var dn = 0, pend = [];
     for (var i = 0; i < d.rows.length; i++) { if (d.rows[i].done) dn++; else pend.push(d.rows[i]); }
-    var head = '<div class="ecl-row"><span class="k">每日任务</span><span class="v">已完成 '
-      + dn + '/' + d.rows.length + (auto ? '' : '（开关关着，只看不做）') + sw + '</span></div>';
+    var head = dHead('已完成 ' + dn + '/' + d.rows.length + (auto ? '' : ' · 开关关着，只看不做'));
     var lines = '';
     var more = 0;
     for (var p = 0; p < pend.length; p++) {
@@ -2883,7 +2895,7 @@ function buildPurchaseRows(input) {
         + '</span></div>';
     }
     if (more > 0) lines += '<div class="ecl-row"><span class="v ecl-sub">· 还有 ' + more + ' 条未完成（只显示前 3 条）</span></div>';
-    return head + lines;
+    return head + (open ? lines : '');
   }
 
   // ───── 兑换码（2026-12-06 Human 第 3 条）──────────────────────────────
@@ -2955,10 +2967,10 @@ function buildPurchaseRows(input) {
     var ui = cfg.ui || {};
     // 2026-12-06 教训：关闭开关时把明细清空了，如果这里不带开关，用户就永远打不开了
     var qAutoOff = (cfg.ui && cfg.ui.questAuto === false);
-    if (!q) return '<div class="ecl-row"><span class="v"><span class="ecl-sub">▸ </span>任务<span class="ecl-sub">（'
+    if (!q) return '<div class="ecl-row"><span class="v"><span class="ecl-sub">▸ </span>战役<span class="ecl-sub">（'
       + (qAutoOff ? '开关关着，不做任务' : '还没扫，开开关后会自动扫') + '）</span></span>'
       + '<label title="关掉就不扫任务、不领奖励、不做任务"><input type="checkbox" data-qauto="1"' + (qAutoOff ? '' : ' checked') + '></label></div>';
-    if (!q.ok) return '<div class="ecl-row"><span class="k">任务</span><span class="v ecl-sub">' + esc('扫失败：' + (q.err || '')) + '</span>'
+    if (!q.ok) return '<div class="ecl-row"><span class="v">▸ 战役<span class="ecl-sub">扫失败：' + esc('扫失败：' + (q.err || '')) + '</span>'
       + '<label title="关掉就不扫任务、不领奖励、不做任务"><input type="checkbox" data-qauto="1"' + ((cfg.ui && cfg.ui.questAuto === false) ? '' : ' checked') + '></label></div>';
     var open = ui.openQuest !== false;
     var mode = q.mode === 'all' ? 'all' : 'calc';
@@ -2967,14 +2979,14 @@ function buildPurchaseRows(input) {
     var qAuto = !(cfg.ui && cfg.ui.questAuto === false);
     var headTxt = '共 ' + q.rows.length + ' 条 · 待领 ' + q.claimable + (q.skippedPolitical ? ' · 政治跳过 ' + q.skippedPolitical : '');
     out.push('<div class="ecl-row" data-act="foldQuest" style="cursor:pointer"><span class="v">'
-      + (open ? '▾ ' : '▸ ') + '任务'
+      + (open ? '▾ ' : '▸ ') + '战役'
       + (open ? '<span class="ecl-sub"> · ' + esc(headTxt) + '</span>' : '<span class="ecl-sub">（' + esc(headTxt) + '）</span>')
       + '</span><label title="关掉就不扫任务、不领奖励、不做任务"><input type="checkbox" data-qauto="1"' + (qAuto ? ' checked' : '') + '></label></div>');
     if (!open) return out.join('');
-    out.push('<div class="ecl-row"><span class="k">任务走法</span><span class="v">'
+    out.push('<div class="ecl-row"><span class="k">战役走法</span><span class="v">'
       + '<select data-qmode="questMode">'
       + '<option value="calc"' + (mode === 'calc' ? ' selected' : '') + '>按脚本计算（挑性价比高的）</option>'
-      + '<option value="all"' + (mode === 'all' ? ' selected' : '') + '>全走任务（按顺序都做）</option>'
+      + '<option value="all"' + (mode === 'all' ? ' selected' : '') + '>全走战役（按顺序都做）</option>'
       + '</select></span></div>');
     if (q.worth && q.worth.length) {
       out.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('待领：' + q.worth.slice(0, 3).map(function (w) { return '#' + w.id + ' ' + (w.note || w.name); }).join(' | ')) + '</span></div>');
@@ -3514,7 +3526,11 @@ function buildPurchaseRows(input) {
       return { ok: true, code: 'E_SUPPLY_NO_NEED', bought: [] };
     }
     // 预算按币种：每件商品用它自己的报价币种对余额（PLN 挂单就用 PLN 余额），不再拿黄金硬比
-    var cap = Number(breadCfg().goldSpendCap);
+    // 2026-12-06 Human：采购预算（金币）语义 —— 留空＝有多少用多少；填 0＝一分金币都不用；填数字＝这一轮上限
+    var capRaw = breadCfg().goldSpendCap;
+    var capNum = (capRaw == null || String(capRaw).trim() === '') ? Infinity : Number(capRaw);
+    if (!isFinite(capNum) || capNum < 0) capNum = Infinity;
+    if (capNum === 0) log('info', 'SUPPLY', '采购预算填 0：这一轮不用金币，只用账上已有的当地币');
     var wasLive = !!(cfg.p2x && cfg.p2x.live);
     if (cfg.p2x) cfg.p2x.live = true; // 本函数只在「人按了买了」或自动补给路径被调用
     var bought = [], spent = 0, spentByCur = {};
@@ -3530,6 +3546,7 @@ function buildPurchaseRows(input) {
         var stuff = bought.filter(function (b) { return b.done; }).length;
         var needLocal = px * Number(it.need);
         var goldLeft = Number(plan.goldBal != null ? plan.goldBal : 0) - (spentByCur['1'] || 0);
+        if (capNum !== Infinity) goldLeft = Math.min(goldLeft, capNum - (spentByCur['1'] || 0));
         if (goldLeft > 0 && needLocal > 0) {
           var fxo = null;
           try { fxo = await fxEnsureLocal(curKey, needLocal); } catch (e) { fxo = null; }
@@ -3598,8 +3615,8 @@ function buildPurchaseRows(input) {
     html.push(xmHtml());
 
     html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
-    html.push(questHtml()
-      + '<div class="ecl-row"><button data-act="supplyBuy" class="ecl-btn sm">补货</button></div>');
+    // 2026-12-06 Human：默认自动补货已经开着，手动「补货」按钮藏起来（逻辑仍保留，debug 里还能调 supply.buy）
+    html.push(questHtml());
     return html.join('');
   }
 
@@ -4534,17 +4551,19 @@ function buildPurchaseRows(input) {
     var curKey = useLocal ? 'local' : 'gold';
     var have = Number(w[curKey]);
     if (!isFinite(have)) return { ok: true, buy: false, code: 'E_BREAD_CURRENCY_UNKNOWN', note: '钱包键位没读到（gold=wallet[1]、local=wallet[17]，键位映射属 ASSUMED_UNVERIFIED）', nextProbe: '确认 /account/getuser 的 wallet 数组 id 与 name 后再判余额' };
-    // goldSpendCap：null = **没授权**（不是无上限，Human 13:16 第 1 条）。真要花黄金时，留空即停手，本卡一分不花。
-    if (curKey === 'gold' && bc.goldSpendCap == null) {
+    // 2026-12-06 Human：预留额度语义改了 —— 留空＝有多少用多少（不再当「没授权」）；只有明确填 0 才是「不用金币」。
+    var capRaw2 = bc.goldSpendCap;
+    var capEmpty2 = (capRaw2 == null || String(capRaw2).trim() === '');
+    if (curKey === 'gold' && !capEmpty2 && Number(capRaw2) === 0) {
       return {
         ok: false, buy: false, code: 'E_BREAD_GOLD_CAP_NOT_AUTHORIZED',
         need: unit, currency: 'gold',
-        note: '黄金额度留空＝没授权花黄金（不是无上限）：本卡不花一分黄金，能花多少由 #45 判',
+        note: '采购预算填 0＝这一轮不用金币（留空才是「有多少用多少」）',
         defaultBehaviorRef: '#45 budget-limits.json',
         nextProbe: '#45 给出 goldSpendCap 授权值后再放开这一单'
       };
     }
-    if (curKey === 'gold' && isFinite(Number(bc.goldSpendCap)) && unit > Number(bc.goldSpendCap)) {
+    if (curKey === 'gold' && !capEmpty2 && isFinite(Number(capRaw2)) && Number(capRaw2) > 0 && unit > Number(capRaw2)) {
       return { ok: false, buy: false, code: 'E_BREAD_GOLD_CAP_EXCEEDED', need: unit, cap: Number(bc.goldSpendCap), note: '这一单要 ' + unit + ' 黄金，超过已授权额度 ' + bc.goldSpendCap };
     }
     var need = unit;
@@ -4975,10 +4994,10 @@ function buildPurchaseRows(input) {
       autoMark('quests');
       var qr = null;
       if (cfg.ui && cfg.ui.questAuto === false) {
-        log('info', '任务', '任务开关关着：本轮不扫不领');
+        log('info', '战役', '任务开关关着：本轮不扫不领');
       } else {
         // 2026-12-06 Human：开关打开就默认扫一遍并领掉已完成的，不再需要点按钮
-        try { qr = await questScan(true); if (qr && qr.claimed) AUTO.claims += qr.claimed; } catch (e) { log('warn', '任务', '扫/领失败（继续跑）：' + ((e && e.message) || e)); }
+        try { qr = await questScan(true); if (qr && qr.claimed) AUTO.claims += qr.claimed; } catch (e) { log('warn', '战役', '扫/领失败（继续跑）：' + ((e && e.message) || e)); }
         try { if (!(cfg.ui && cfg.ui.dailyAuto === false)) await dailyScan(true); } catch (e) { }
       }
 
