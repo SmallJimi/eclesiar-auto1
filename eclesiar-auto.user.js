@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.23
+// @version      0.5.24
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.23';
+  var VERSION = '0.5.24';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2255,6 +2255,22 @@ function buildPurchaseRows(input) {
       else if (act === 'viewLevel') { setGoldMode(false); setView('level'); }
       else if (act === 'viewGold') { setGoldMode(true); setView('gold'); try { goldRunOnce().then(function () { try { renderGoldSec(); } catch (e) { } }).catch(function (e) { log('warn', '赚金币', (e && e.message) || ''); }); } catch (e) { } }
       else if (act === 'viewBack') { setView('main'); }
+      else if (act === 'ticketRun') {
+        (async function () {
+          var c = state.courier || null;
+          var need = (c && c.worthCount) || 0;
+          if (!need) { log('info', '机票', '没有值得做的单，先不算票'); return; }
+          var firstTk = null;
+          ((c && c.rows) || []).forEach(function (r) { if (r.worth === true && firstTk == null && r.tkq) firstTk = r.tkq; });
+          if (ticketMode() === 'stock') {
+            var ep = await energyPotential();
+            log('info', '机票', '库存优先：仓库里最高档 Q' + (ep && ep.ticketQ ? ep.ticketQ : '—') + ' × ' + (ep && ep.ticketN ? ep.ticketN : 0) + ' 张，够 ' + need + ' 趟' + ((ep && ep.ticketN >= need) ? '（够用，不买）' : '（不够，缺 ' + (need - (ep.ticketN || 0)) + ' 张，按下面品质算着买）'));
+            return;
+          }
+          var b = await bulkTicketPlan(need, firstTk);
+          log(b.ok ? 'ok' : 'warn', '机票', b.ok ? ('要 ' + b.need + ' 张，最便宜 Q' + b.q + ' 在 ' + b.country + '（' + fmtNum(b.unitGold) + ' G/张，共 ' + fmtNum(b.totalGold) + ' G）') : ('算不出：' + (b.code || '') + ' ' + (b.note || '')));
+        })().catch(function (e) { log('warn', '机票', (e && e.message) || ''); });
+      }
       else if (act === 'mineRun') { mineAvailable().then(function (r) { log(r.ok ? 'ok' : 'warn', '挖金矿', r.ok ? ('读到 ' + r.rows.length + ' 个矿区') : (r.note || '读不到')); }).catch(function (e) { log('warn', '挖金矿', (e && e.message) || ''); }); }
       else if (act === 'courierRun') { courierScan().then(function (r) { log(r.ok ? 'ok' : 'warn', '快递', r.ok ? ('今天 ' + r.today + '/' + r.limit + ' 单 · 值得做 ' + (r.worthCount || 0) + ' 单') : (r.note || '读不到')); }).catch(function (e) { log('warn', '快递', (e && e.message) || ''); }); }
       else if (act === 'guideRun') { log('info', '导购', '待开发'); }
@@ -2298,6 +2314,34 @@ function buildPurchaseRows(input) {
         cfg.ui.dailyAuto = (t.checked === true);
         saveCfg(); renderSafe();
         log('info', '每日', cfg.ui.dailyAuto ? '每日任务开关已开：每轮结束自动扫进度，脚本自己去做' : '每日任务开关已关：只看进度，不做');
+        return;
+      }
+      if (t.getAttribute && t.getAttribute('data-gmineh')) {
+        cfg.ui = cfg.ui || {};
+        var hv = String(t.value || '').replace(/[^12]/g, '').slice(0, 1);
+        cfg.ui.mineHours = hv;
+        try { saveCfg(); } catch (e) { }
+        log('info', '挖金矿', hv ? ('只挖 ' + hv + ' 小时（你手填的）') : '小时数留空：脚本自己算最优班次');
+        try { renderGoldSec(); } catch (e) { }
+        return;
+      }
+      if (t.getAttribute && t.getAttribute('data-gtmode')) {
+        cfg.ui = cfg.ui || {};
+        cfg.ui.ticketMode = (String(t.value) === 'stock') ? 'stock' : 'auto';
+        try { saveCfg(); } catch (e) { }
+        log('info', '机票', cfg.ui.ticketMode === 'stock' ? '库存优先：先啃仓库里的票，不够再算着买' : '脚本自动买：按品质算着买');
+        try { renderGoldSec(); } catch (e) { }
+        return;
+      }
+      if (t.getAttribute && t.getAttribute('data-gtq')) {
+        if (!cfg.p1) cfg.p1 = {};
+        var which = t.getAttribute('data-gtq');
+        var qv = String(t.value || '').match(/[1-5]/);
+        if (!qv) { log('warn', '机票', '要填 1-5 的数字'); try { renderGoldSec(); } catch (e) { } return; }
+        if (which === 'min') cfg.p1.ticketQMin = Number(qv[0]); else cfg.p1.ticketQMax = Number(qv[0]);
+        try { saveCfg(); } catch (e) { }
+        log('info', '机票', '优先 Q' + (Number(cfg.p1.ticketQMin) || 5) + ' → 最低接受 Q' + (Number(cfg.p1.ticketQMax) || 3));
+        try { renderGoldSec(); } catch (e) { }
         return;
       }
       if (t.getAttribute && t.getAttribute('data-gsw')) {
@@ -3400,10 +3444,19 @@ function buildPurchaseRows(input) {
     saveCfg();
   }
   function mineShiftChoice() {
-    var raw = String((cfg.p1 && cfg.p1.bread && cfg.p1.bread.mineShift) || '');
-    if (/1/.test(raw) && !/自动/.test(raw)) return 1;
-    if (/2/.test(raw)) return 2;
+    // 2026-12-06 Human：赚金币页「挖金矿」右侧手填 1 或 2 = 只挖 1/2 小时；不填 = 脚本自己算最优
+    var raw = String((cfg.ui && cfg.ui.mineHours) || '').trim();
+    if (/^1/.test(raw)) return 1;
+    if (/^2/.test(raw)) return 2;
+    var legacy = String((cfg.p1 && cfg.p1.bread && cfg.p1.bread.mineShift) || '');
+    if (/2/.test(legacy)) return 2;
+    if (/1/.test(legacy) && !/自动/.test(legacy)) return 1;
     return 0;   // 0 = 自动择优
+  }
+  // 机票用哪张：'auto' = 脚本按品质算着买 / 'stock' = 先啃仓库库存（用户口径）
+  function ticketMode() {
+    var m = (cfg.ui && cfg.ui.ticketMode) || 'auto';
+    return (m === 'stock') ? 'stock' : 'auto';
   }
   // 机票成本：矿场/快递目的地都用同一套算法（机票钱 + 能量折金），缺票按市场同档最低价
   async function tripCostTo(countryId) {
@@ -5325,7 +5378,7 @@ function buildPurchaseRows(input) {
         + '<button data-act="viewGold" class="ecl-btn ecl-modebtn' + (goldModeOn() ? ' primary' : '') + '">赚金币模式</button>'
         + '</div>';
     } else {
-      box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn">← 返回</button><span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span></div>';
+      box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">← 返回</button><span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span></div>';
     }
   }
   function renderGoldSec() {
@@ -5334,19 +5387,33 @@ function buildPurchaseRows(input) {
     if (getView() !== 'gold') { box.innerHTML = ''; return; }
     var am = !(cfg.ui && cfg.ui.autoMine === false);
     var ac = !(cfg.ui && cfg.ui.autoCourier === false);
-    function row(btn, act, on, sw) {
+    var hours = String((cfg.ui && cfg.ui.mineHours) || '');
+    var tm = ticketMode();
+    var tlo = Number(cfg.p1 && cfg.p1.ticketQMin) || 5;
+    var thi = Number(cfg.p1 && cfg.p1.ticketQMax) || 3;
+    var bulk = !!(cfg.p1 && cfg.p1.bread && cfg.p1.bread.ticketBulk === true);
+    function sw(on, key, tip) {
+      return '<label class="ecl-sw" title="' + esc(tip || '开＝自动做；关＝只算不写') + '"><input type="checkbox" data-gsw="' + key + '"' + (on ? ' checked' : '') + '><span></span></label>';
+    }
+    function head(btn, act, right) {
       return '<div class="ecl-row"><button data-act="' + act + '" class="ecl-btn ecl-goldbtn">' + btn + '</button>'
-        + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px"><span class="ecl-sub">' + (on ? '自动' : '只算') + '</span>'
-        + '<label class="ecl-sw" title="开＝自动做；关＝只算不写"><input type="checkbox" data-gsw="' + sw + '"' + (on ? ' checked' : '') + '><span></span></label></span></div>';
+        + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">' + right + '</span></div>';
     }
     var pm = state.goldMine || null;
     var cc = state.courier || null;
     var cur = locInfo();
     var shiftTxt = mineShiftChoice() === 1 ? '只做 1 小时' : (mineShiftChoice() === 2 ? '只做 2 小时' : '自动择优');
     var rows = [];
-    rows.push(row('挖金矿', 'mineRun', am, 'mine'));
+    // 挖金矿：按钮 + 开关 + 手填 1/2 小时（不填＝自动择优）
+    rows.push(head('挖金矿', 'mineRun',
+      '<span class="ecl-sub">' + (am ? '自动' : '只算') + '</span>'
+      + sw(am, 'mine')
+      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3.2em;text-align:center" maxlength="1" inputmode="numeric" placeholder="空=自动" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
+      + '<span class="ecl-sub">小时</span>'
+    ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt + ' · 目标国 ' + String((pm && pm.countryId) || cur.countryId || '—') + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
-    rows.push(row('快递任务', 'courierRun', ac, 'courier'));
+    // 快递任务
+    rows.push(head('快递任务', 'courierRun', '<span class="ecl-sub">' + (ac ? '自动' : '只算') + '</span>' + sw(ac, 'courier')));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(cc ? (cc.err ? ('读不到：' + cc.err) : (cc.today + '/' + cc.limit + ' 单 · 清单 ' + cc.rows.length + ' 条 · 值得做 ' + (cc.worthCount || 0) + ' 单')) : '还没扫（进模式后自动扫）') + '</span></div>');
     if (cc && cc.rows && cc.rows.length) {
       for (var gi = 0; gi < cc.rows.length && gi < 3; gi++) {
@@ -5354,8 +5421,18 @@ function buildPurchaseRows(input) {
         rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (gr.id != null ? gr.id : gi) + ' ' + (gr.originName || '?') + ' → ' + (gr.destName || '?') + ' · 报酬 ' + fmtNum(gr.pay) + ' G · 货钱 ' + fmtNum(gr.cargoGold) + ' G · 我方净值 ' + (gr.net >= 0 ? '+' : '') + fmtNum(gr.net) + ' G' + (gr.worth ? '（值得）' : '（不划算）')) + '</span></div>');
       }
     }
-    rows.push('<div class="ecl-row"><span class="k">机票</span><span class="v ecl-sub">' + esc((cfg.p1 && cfg.p1.bread && cfg.p1.bread.ticketBulk === true) ? '一次买齐（按值得做的单数算票）' : '用到再买') + '</span></div>');
-    rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-sub" style="margin-left:8px">待开发</span></div>');
+    // 机票：功能键（算一次票钱）+ 模式下拉 + 「优先 → 范围」两个一格
+    rows.push(head('机票', 'ticketRun',
+      '<select data-gtmode="1" class="ecl-gsel" aria-label="机票采购方式" title="脚本自动买 = 按品质算着买；库存优先 = 先啃仓库里的票">'
+      + '<option value="auto"' + (tm === 'auto' ? ' selected' : '') + '>自动买</option>'
+      + '<option value="stock"' + (tm === 'stock' ? ' selected' : '') + '>库存优先</option></select>'
+      + '<input type="text" data-gtq="min" value="' + esc(String(tlo)) + '" style="width:2.6em;text-align:center" maxlength="1" inputmode="numeric" aria-label="优先档" title="优先用哪一档（优先度）：1-5">'
+      + '<span class="ecl-sub" title="箭头＝优先级与范围：先看左边这档，没有再看右边那档">→</span>'
+      + '<input type="text" data-gtq="max" value="' + esc(String(thi)) + '" style="width:2.6em;text-align:center" maxlength="1" inputmode="numeric" aria-label="最低档" title="最低可接受到哪一档（范围）：1-5">'
+    ));
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('用票：' + (tm === 'auto' ? '脚本算着买' : '先啃库存') + ' · Q' + tlo + ' → Q' + thi + ' · 一次买齐' + (bulk ? '开' : '关')) + '</span></div>');
+    // 导购：批注黄色（鲜艳），暂不开放
+    rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-guide" style="margin-left:8px">待开发</span></div>');
     box.innerHTML = rows.join('');
   }
   function syncRunBtn() {
@@ -6861,6 +6938,10 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-modebtn.primary{border-color:#3c6ea5;background:#1b3350}',
       '#ecl-auto-panel .ecl-goldbtn{color:#8ab4f8;border-color:#2f4d70}',
       '#ecl-auto-panel .ecl-viewrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      /* 2026-12-06 Human：导购批注要黄色、鲜艳一点 */
+      '#ecl-auto-panel .ecl-guide{color:#ffcf3d;font-weight:600;font-size:12px}',
+      '#ecl-auto-panel .ecl-gsel{background:#12151a;color:#d7dde5;border:1px solid #2b3038;border-radius:6px;padding:2px 4px;font-size:12px}',
+      '#ecl-auto-panel .ecl-goldsec input[data-gmineh],#ecl-auto-panel .ecl-goldsec input[data-gtq]{background:#0d1013;color:#e3b341;border:1px solid #46505c;border-radius:6px;padding:2px 3px;font-size:12px;text-align:center}',
       '#ecl-auto-panel .ecl-vernum{color:#e3b341;font-weight:700;font-size:13px;letter-spacing:.2px}',
       '#ecl-auto-panel .ecl-vernum:hover{color:#ffd479}',
   '#ecl-auto-panel .ecl-row{font-size:13px}',
