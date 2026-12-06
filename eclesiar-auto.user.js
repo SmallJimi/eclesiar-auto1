@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.26
+// @version      0.5.27
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.26';
+  var VERSION = '0.5.27';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2225,7 +2225,7 @@ function buildPurchaseRows(input) {
         cfg.ui = cfg.ui || {}; cfg.ui.openMarket = !cfg.ui.openMarket; saveCfg(); renderBreadSafe();
       }
       else if (act === 'foldQuest') {
-        cfg.ui = cfg.ui || {}; cfg.ui.openQuest = (cfg.ui.openQuest === false); saveCfg(); renderSafe();
+        cfg.ui = cfg.ui || {}; cfg.ui.openQuest = (cfg.ui.openQuest !== true); saveCfg(); renderSafe();
       }
       else if (act === 'foldDaily') {
         cfg.ui = cfg.ui || {}; cfg.ui.openDaily = !cfg.ui.openDaily; saveCfg(); renderBreadSafe();
@@ -2333,6 +2333,17 @@ function buildPurchaseRows(input) {
         try { renderGoldSec(); } catch (e) { }
         return;
       }
+      if (t.getAttribute && t.getAttribute('data-gcmax')) {
+        cfg.p1 = cfg.p1 || {};
+        cfg.p1.bread = cfg.p1.bread || {};
+        var gm = Number(String(t.value || '').replace(/[^0-9]/g, ''));
+        if (!isFinite(gm) || gm <= 0) gm = 20;
+        cfg.p1.bread.courierMax = Math.min(20, Math.floor(gm));
+        try { saveCfg(); } catch (e) { }
+        log('info', '快递', '每天上限：' + cfg.p1.bread.courierMax + ' 单');
+        try { renderGoldSec(); } catch (e) { }
+        return;
+      }
       if (t.getAttribute && t.getAttribute('data-gtq')) {
         if (!cfg.p1) cfg.p1 = {};
         var which = t.getAttribute('data-gtq');
@@ -2342,6 +2353,18 @@ function buildPurchaseRows(input) {
         try { saveCfg(); } catch (e) { }
         log('info', '机票', '优先 Q' + (Number(cfg.p1.ticketQMin) || 5) + ' → 最低接受 Q' + (Number(cfg.p1.ticketQMax) || 3));
         try { renderGoldSec(); } catch (e) { }
+        return;
+      }
+      if (t.getAttribute && t.getAttribute('data-pointskill')) {
+        cfg.ui = cfg.ui || {};
+        var psk = String(t.value || '');
+        var okPsk = false;
+        for (var pi = 0; pi < POINT_SKILLS.length; pi++) { if (POINT_SKILLS[pi][0] === psk) okPsk = true; }
+        if (!okPsk) psk = 'endurance';
+        cfg.ui.pointSkill = psk;
+        try { saveCfg(); } catch (e) { }
+        log('info', 'AUTO', '属性点以后自动投：' + pointSkillLabel(psk) + '（' + psk + '）');
+        try { render(); } catch (e) { }
         return;
       }
       if (t.getAttribute && t.getAttribute('data-gsw')) {
@@ -2410,11 +2433,11 @@ function buildPurchaseRows(input) {
         render();
         return;
       }
-      if (k === 'mineShift') {
+      if (k === 'mineShiftLegacy') {
         try { cfg.p1.bread.mineShift = String(t.value); } catch (e) { }
         saveCfg(); render(); return;
       }
-      if (k === 'courierMax') {
+      if (k === 'courierMaxLegacy') {
         var cm = Number(String(t.value || '').trim());
         if (!isFinite(cm) || cm <= 0) cm = 20;
         try { cfg.p1.bread.courierMax = Math.min(20, Math.floor(cm)); } catch (e) { }
@@ -2805,9 +2828,7 @@ function buildPurchaseRows(input) {
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '每日任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '每日任务优先': '每日任务优先（先把每日 8 条做完再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线；选「每日任务优先」时开跑前先把每日任务/领奖/战役买装备做完（都不吃体力），再练光体力' },
     { k: 'mode', t: 'enum', label: '模式', s: 1, opts: ['练级模式', '赚金币模式'], labs: { '练级模式': '练级模式（训练升级）', '赚金币模式': '赚金币模式（挖金矿 + 快递）' }, hint: '两个模式二选一：练级模式练体力升级；赚金币模式赚钱（挖金矿 1h/2h、快递任务，都按机票成本算是否值得）。切换后主面板只显示对应内容' },
-    { k: 'mineShift', t: 'enum', label: '挖金矿', s: 1, opts: ['自动择优', '1 小时', '2 小时'], labs: { '自动择优': '自动择优（按每金币/每体力算）', '1 小时': '只做 1 小时', '2 小时': '只做 2 小时' }, hint: '按「每小时净收益 ÷ 机票+能量成本」择优：1 小时班次多、准备成本摊薄；2 小时单次产量高、占位久。矿场在别国时机票计入成本' },
-    { k: 'courierMax', t: 'text', label: '快递上限/天（最多 20）', s: 1, hint: '每天最多接几单，默认 20（服务端上限 20）：单子奖励含 Q3 机票，但机票要一次性多买才省，所以脚本会先算「要飞几趟、一共要几张票」，再去最便宜的票源一次性买齐' },
-    { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量；到点自动排 20 分钟后续跑）' },
+    { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量）。到点按递减退避续跑：第 1 次停 3 分钟、第 2 次 8 分钟、之后每次 20 分钟' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
@@ -3702,7 +3723,8 @@ function buildPurchaseRows(input) {
       + '<label title="关掉就不扫任务、不领奖励、不做任务"><input type="checkbox" data-qauto="1"' + (qAutoOff ? '' : ' checked') + '></label></div>';
     if (!q.ok) return '<div class="ecl-row"><span class="v">▸ 战役<span class="ecl-sub">扫失败：' + esc('扫失败：' + (q.err || '')) + '</span>'
       + '<label title="关掉就不扫任务、不领奖励、不做任务"><input type="checkbox" data-qauto="1"' + ((cfg.ui && cfg.ui.questAuto === false) ? '' : ' checked') + '></label></div>';
-    var open = ui.openQuest !== false;
+    // 2026-12-06 Human：战役默认收起，点标题才展开
+    var open = ui.openQuest === true;
     var mode = q.mode === 'all' ? 'all' : 'calc';
     var out = [];
     // 2026-12-06 Human：折叠箭头搬到左边（与上面两块一致），右侧放任务总开关
@@ -5461,7 +5483,16 @@ function buildPurchaseRows(input) {
     ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt + ' · 目标国 ' + String((pm && pm.countryId) || cur.countryId || '—') + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
     // 快递任务
-    rows.push(head('快递任务', 'courierRun', '<span class="ecl-sub">' + (ac ? '自动' : '只算') + '</span>' + sw(ac, 'courier')));
+    var cMax = Number((cfg.p1 && cfg.p1.bread && cfg.p1.bread.courierMax) || 20);
+    if (!isFinite(cMax) || cMax <= 0) cMax = 20;
+    var cMaxV = Math.min(20, Math.floor(cMax));
+    var cMaxHtml = '<input type="text" data-gcmax="1" value="' + esc(String(cMaxV)) + '" style="width:2.6em;text-align:center" maxlength="2" inputmode="numeric" aria-label="每天上限" title="每天最多接几单（服务端上限 20）">'
+      + '<span class="ecl-sub">单/天</span>';
+    rows.push(head('快递任务', 'courierRun',
+      '<span class="ecl-sub">' + (ac ? '自动' : '只算') + '</span>'
+      + sw(ac, 'courier')
+      + cMaxHtml
+    ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(cc ? (cc.err ? ('读不到：' + cc.err) : (cc.today + '/' + cc.limit + ' 单 · 清单 ' + cc.rows.length + ' 条 · 值得做 ' + (cc.worthCount || 0) + ' 单')) : '还没扫（进模式后自动扫）') + '</span></div>');
     if (cc && cc.rows && cc.rows.length) {
       for (var gi = 0; gi < cc.rows.length && gi < 3; gi++) {
@@ -5613,7 +5644,8 @@ function buildPurchaseRows(input) {
       barsBox.innerHTML = [
         '<div class="ecl-row"><span class="k">能量</span><span class="v" title="' + esc(s.sources.bars || '') + '">' + fmtPair(s.energy, s.maxEnergy) + '</span></div>',
         '<div class="ecl-row"><span class="k">食物次数</span><span class="v" title="' + esc(s.sources.bars || '') + '">' + fmtPair(s.food, s.maxFood) + '</span></div>',
-        '<div class="ecl-row"><span class="k">未分配点</span><span class="v" title="' + esc(s.sources.unspent || '') + '">' + (s.unspent == null ? '-' : s.unspent) + '</span></div>'
+        '<div class="ecl-row"><span class="k">未分配点</span><span class="v" title="' + esc(s.sources.unspent || '') + '">' + (s.unspent == null ? '-' : s.unspent) + '</span>'
+          + '<select data-pointskill="1" class="ecl-gsel" aria-label="属性点加哪一项" title="升级后自动把点数加到这里（默认耐力）">' + pointSkillOpts() + '</select></div>'
       ].join('');
     } else { barsBox.innerHTML = ''; }
 
@@ -6348,7 +6380,33 @@ function buildPurchaseRows(input) {
   }
 
   // 补能四级：Q5 → Q4 → 医疗包 → 停。返回 {ok, kind, code, note}
-/* #138 属性点全投耐力 */
+/* #138 属性点：投哪一项由用户下拉决定（默认耐力） */
+  // 2026-12-06 Human：升级后自动加点，加哪项由「未分配点」右边的下拉决定
+  var POINT_SKILLS = [
+    ['strength', '力量'], ['accuracy', '命中'], ['luck', '幸运'],
+    ['endurance', '耐力'], ['leadership', '领导力'],
+    ['economic_aptitude', '经济天赋'], ['construction_efficiency', '建造效率']
+  ];
+  function pointSkillKey() {
+    var k = String((cfg.ui && cfg.ui.pointSkill) || '');
+    for (var i = 0; i < POINT_SKILLS.length; i++) { if (POINT_SKILLS[i][0] === k) return k; }
+    return 'endurance';
+  }
+  function pointSkillLabel(key) {
+    var k = key || pointSkillKey();
+    for (var i = 0; i < POINT_SKILLS.length; i++) { if (POINT_SKILLS[i][0] === k) return POINT_SKILLS[i][1]; }
+    return '耐力';
+  }
+  function pointSkillOpts() {
+    var cur = pointSkillKey();
+    var out = '';
+    for (var i = 0; i < POINT_SKILLS.length; i++) {
+      var v = POINT_SKILLS[i][0];
+      out += '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + POINT_SKILLS[i][1] + '</option>';
+    }
+    return out;
+  }
+
   // 一次只读快照：只取三个数，别的地方要别的字段另开函数，避免这里越张越大。
   // max 这个数只能来自 getuser 回读（不是常量），调用方断言里会核它的来源。
   function autoAllocSnapshot(gu) {
@@ -6359,7 +6417,8 @@ function buildPurchaseRows(input) {
     //   按 data.stats 读会让 gain 恒为 null，导致「写成功了却报 E_ALLOC_UNVERIFIED」。
     var st = (a.stats && typeof a.stats === 'object') ? a.stats : (d.stats || {});
     var bars = autoBars(d) || {};
-    return { unspent: num(a.unspent_points, null), endurance: num(st.endurance, null), max: num(bars.maxEnergy, null) };
+    var pk = pointSkillKey();
+    return { unspent: num(a.unspent_points, null), endurance: num(st.endurance, null), stat: num(st[pk], null), statKey: pk, max: num(bars.maxEnergy, null) };
   }
 
   // 等级：真网回包里 data.level 是标量（lead 15:42 实测 level=11），但别处形态没定，两种都认。
@@ -6386,10 +6445,12 @@ function buildPurchaseRows(input) {
       // 投点前读不到上限就没法做「上限有没有涨」的判断，别拿常量顶上。
       return { ok: false, code: 'E_ALLOC_CAP_UNKNOWN', note: '投点前回读取不到 max_energy，不发加点请求' };
     }
-    log('info', 'AUTO', '属性点：回读 unspent_points=' + amount + '，全部投耐力（先加点，再补能；投点前能量上限 '
+    var sk = pointSkillKey();
+    var lb = pointSkillLabel(sk);
+    log('info', 'AUTO', '属性点：回读 unspent_points=' + amount + '，全部投' + lb + '（' + sk + '）（先加点，再补能；投点前能量上限 '
       + before.max + ' 来自 getuser 回读）');
     try {
-      await apiWrite('/account/stats/allocate', { method: 'POST', form: { stat: 'endurance', amount: amount } });
+      await apiWrite('/account/stats/allocate', { method: 'POST', form: { stat: sk, amount: amount } });
     } catch (e) {
       return { ok: false, code: autoErrorCode(e), note: (e && e.message) || '' };
     }
@@ -6400,10 +6461,10 @@ function buildPurchaseRows(input) {
       log('err', 'AUTO', '属性点：分配后回读失败，无法校验，按失败处理（不重试）');
       return { ok: false, code: 'E_ALLOC_UNVERIFIED', note: '分配后 getuser 失败' };
     }
-    var gain = (after.endurance != null && before.endurance != null) ? (after.endurance - before.endurance) : null;
+    var gain = (after.stat != null && before.stat != null) ? (after.stat - before.stat) : null;
     var left = after.unspent;
     if (gain !== amount || left !== 0) {
-      log('err', 'AUTO', '属性点校验不过：endurance ' + before.endurance + ' → ' + after.endurance
+      log('err', 'AUTO', '属性点校验不过：' + sk + ' ' + before.stat + ' → ' + after.stat
         + '（增量 ' + gain + '，应为 ' + amount + '），剩余点数 ' + left + '（应为 0）；不重试');
       return { ok: false, code: 'E_ALLOC_UNVERIFIED', note: 'gain=' + gain + ' left=' + left + ' amount=' + amount };
     }
@@ -6412,10 +6473,10 @@ function buildPurchaseRows(input) {
     var capCode = capChanged ? '' : 'E_ALLOC_CAP_UNCHANGED';
     var capNextProbe = capChanged ? '' : '连投 5 点后复读一次 max_energy，看它是否跟涨';
     if (capChanged) {
-      log('ok', 'AUTO', '属性点已投耐力：endurance ' + before.endurance + ' → ' + after.endurance + '（+' + gain
+      log('ok', 'AUTO', '属性点已投' + lb + '：' + sk + ' ' + before.stat + ' → ' + after.stat + '（+' + gain
         + '），剩余点数 0；能量上限 ' + before.max + ' → ' + after.max);
     } else {
-      log('warn', 'AUTO', '属性点已投耐力：endurance ' + before.endurance + ' → ' + after.endurance + '（+' + gain
+      log('warn', 'AUTO', '属性点已投' + lb + '：' + sk + ' ' + before.stat + ' → ' + after.stat + '（+' + gain
         + '），剩余点数 0；能量上限 没变（' + before.max + '），记 ' + capCode + '：nextProbe=' + capNextProbe);
     }
     return {
