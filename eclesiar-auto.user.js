@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.1
+// @version      0.5.2
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.1';
+  var VERSION = '0.5.2';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2246,7 +2246,15 @@ function buildPurchaseRows(input) {
         log('info', '机票', '机票Q → ' + parseTicketQs().map(function (x) { return 'Q' + x; }).join(' → ') + '（脚本按机票钱 + 能量折金选）');
         saveCfg(); renderSafe(); return;
       }
-      if (k === 'promo') {
+        if (k === 'questActions') {
+          // 2026-12-06 Human：开关只管「自动跑时要不要替你做战役动作」，具体买什么仍由战役自己定
+          if (!cfg.ui) cfg.ui = {};
+          cfg.ui.questActions = (t.checked === true);
+          saveCfg();
+          log('info', 'QUEST', '战役自动做动作：' + (cfg.ui.questActions ? '开' : '关'));
+          return;
+        }
+        if (k === 'promo') {
         cfg.p1.bread.promo = promoParse(String(t.value || '')).join(',');
         saveCfg();
         log('info', '兑换码', '已记下 ' + promoParse(String(t.value || '')).length + ' 个码，点「领兑换码」去领');
@@ -2366,6 +2374,8 @@ function buildPurchaseRows(input) {
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
+    // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
+    { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 },
     // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
     { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' }
@@ -3140,7 +3150,14 @@ function buildPurchaseRows(input) {
     var okCode = Number(j && j.code) === 200;
     var d = (j && j.data) || {};
     log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q : '无') + '）' : '飞行被拒：' + ((j && j.description) || resp.status)));
-    if (okCode) { try { state.snapshot = null; } catch (e) { } scheduleRender(); }
+    if (okCode) {
+      // 2026-12-06：到岸后必须先刷新「我在哪、当地用什么币」——换汇/买货都靠它，
+      //   否则会拿出发国的币种去付目的地的账（Human 说的「到岸换汇」就是这个坑）。
+      try { state.snapshot = null; state.p2Offers = null; state.xm = null; } catch (e) { }
+      try { await refreshLoc(); } catch (e) { }
+      try { log('info', 'TRAVEL', '到岸位置：' + (locInfo().regionName || '?') + '（国 ' + (locInfo().countryId == null ? '?' : locInfo().countryId) + '，币种 ' + locInfo().currencyId + '）'); } catch (e) { }
+      scheduleRender();
+    }
     return { ok: okCode, code: okCode ? 'E_TRAVEL_OK' : 'E_TRAVEL_REFUSED', regionId: rid, ticket: q, energy: d.energy == null ? null : Number(d.energy), region: d.region || null, raw: j };
   }
 
@@ -3192,6 +3209,209 @@ function buildPurchaseRows(input) {
     return r;
   }
   // 本币不够时用金币吃最便宜的 SELL 挂单（这是换汇，不是游戏写动作；不走写预算，但要活动信号）
+    // ===== 2026-12-06 Human：P0 —— 换汇不是「先换一笔钱」，而是「先算清要买的东西值多少」 =====
+  //   Human 原话：「到岸换汇这一步不是纯换汇，而是要看需要买的东西的价值，然后对应金额换汇，
+  //                正好战役买武器可以用到这一步」
+  //   所以顺序固定成四步：定品（买什么/几件）→ 定价（单价×件数=当地币总价）
+  //                      → 只补差额（余额不够才换，且只换差额）→ 下单。
+  //   与「余额不够才换」的区别：这里换汇金额是「这次要买的东西的价」，不是拍一个 needLocal。
+  function locInfo() {
+    var sn = state.snapshot || {};
+    if (!sn.region && state.region) sn = Object.assign({}, sn, { region: state.region });
+    var reg = sn.region || state.region || null;
+    var cc = (reg && reg.country) ? reg.country : (sn.country || {});
+    var cur = (cc && cc.currency && cc.currency.id != null) ? Number(cc.currency.id) : null;
+    var mc = sn.market_country || null;
+    if (cur == null && mc && mc.currency && mc.currency.id != null) cur = Number(mc.currency.id);
+    return {
+      regionId: reg && reg.id != null ? Number(reg.id) : null,
+      regionName: (reg && reg.name) || null,
+      countryId: cc && cc.id != null ? Number(cc.id) : (mc && mc.id != null ? Number(mc.id) : null),
+      countryName: (cc && cc.name) || null,
+      currencyId: cur == null ? 17 : cur
+    };
+  }
+  async function refreshLoc() {
+    try {
+      var d = await apiGetUser();   // 该函数直接返回 getuser 的 data 对象
+      if (d && d.region) { state.region = d.region; state.snapshot = null; }
+      return { ok: true, loc: locInfo(), user: d ? { id: d.id, level: d.level } : null };
+    } catch (e) {
+      return { ok: false, code: 'E_LOC_REFRESH_FAILED', msg: String((e && e.message) || e) };
+    }
+  }
+  async function readWalletNow() {
+    var map = {};
+    try {
+      var r = await rawFetch(API + '/account/getuser', {
+        method: 'POST', credentials: 'omit', cache: 'no-store', body: '',
+        headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' }
+      });
+      var j = await r.json();
+      var w = (j && j.data && j.data.wallet);
+      if (Array.isArray(w)) {
+        for (var i = 0; i < w.length; i++) {
+          var it = w[i] || {};
+          var id = it.id != null ? Number(it.id) : (it.currency && Number(it.currency.id));
+          var v = Number(it.value != null ? it.value : it.amount);
+          if (id != null && isFinite(v)) map[String(id)] = v;
+        }
+      } else if (w && typeof w === 'object') {
+        // 真机形状：{"1":33,"17":5.938} —— 键是币种 id，值是数量
+        for (var k in w) {
+          if (!Object.prototype.hasOwnProperty.call(w, k)) continue;
+          var vv = Number(w[k]);
+          if (isFinite(vv)) map[String(k)] = vv;
+        }
+      }
+    } catch (e) { }
+    return map;
+  }
+  // 只补差额：costLocal 是「这次要买的东西」的当地币总价，余额够就一分不换
+  async function fundForLocalCost(costLocal, why) {
+    var cost = Number(costLocal);
+    if (!isFinite(cost) || cost <= 0) return { ok: true, code: 'E_FUND_NO_COST', short: 0 };
+    var loc = locInfo();
+    var curId = String(loc.currencyId);
+    var wal = await readWalletNow();
+    var bal = Number(wal[curId] || 0);
+    var short = cost - bal;
+    var out = { ok: true, code: 'E_FUND_OK', curId: curId, cost: cost, bal: bal, short: short > 0 ? short : 0, gold: 0, exchanged: 0 };
+    if (short <= 1e-9) { log('info', 'FUND', '余额够：要花 ' + fmtNum(cost) + '，账上有 ' + fmtNum(bal) + '（' + (why || '') + '），不换汇'); return out; }
+    var gold = Number(wal['1'] || 0);
+    if (gold <= 0) { out.ok = false; out.code = 'E_FUND_NO_GOLD'; log('warn', 'FUND', '差额 ' + fmtNum(short) + ' 但金币是 0，换不了（' + (why || '') + '）'); return out; }
+    var fxo = null;
+    try { fxo = await fxEnsureLocal(curId, short); } catch (e) { fxo = null; }
+    if (!fxo || !fxo.ok) {
+      out.ok = false;
+      out.code = (fxo && fxo.code) || 'E_FUND_FX_FAILED';
+      log('warn', 'FUND', '换汇没成（' + out.code + '）：要买的东西 ' + fmtNum(cost) + ' 本币，差 ' + fmtNum(short) + '（' + (why || '') + '）');
+      return out;
+    }
+    out.exchanged = Number(fxo.local) || short;
+    out.gold = Number(fxo.goldCost) || 0;
+    log('ok', 'FUND', '按件换汇：要买的这批值 ' + fmtNum(cost) + ' 本币，差额 ' + fmtNum(short) + ' → 花 ' + fmtNum(out.gold) + ' G 换到 ' + fmtNum(out.exchanged) + '（' + (why || '') + '）');
+    return out;
+  }
+  // 在指定国家的市场里，按「单价从低到高」凑够 qty 件，返回每张挂单各买几件 + 当地币总价
+  async function purchaseCheapest(itemIds, qty, opts) {
+    opts = opts || {};
+    var ids = (itemIds || []).map(Number).filter(function (x) { return isFinite(x) && x > 0; });
+    var need0 = Number(qty);
+    if (!ids.length || !isFinite(need0) || need0 <= 0) return { ok: false, code: 'E_PICK_BAD_ARGS' };
+    var loc = locInfo();
+    var cid = opts.countryId != null ? Number(opts.countryId) : loc.countryId;
+    if (!cid) {
+      try { await refreshLoc(); } catch (e) { }
+      loc = locInfo();
+      cid = opts.countryId != null ? Number(opts.countryId) : loc.countryId;
+    }
+    var resp = await rawFetch(API + '/market/get', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'countryid=' + encodeURIComponent(String(cid)) + '&limit=500'
+    });
+    var j = await resp.json();
+    var offers = (j && j.data && j.data.offers) || [];
+    var cand = [];
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i] || {};
+      if (ids.indexOf(Number(o.item_id)) < 0) continue;
+      var v = Number(o.value), sp = Number(o.supply);
+      if (!isFinite(v) || v <= 0 || !isFinite(sp) || sp <= 0) continue;
+      cand.push({ id: String(o.id), itemId: Number(o.item_id), q: Number(o.quality), v: v, sp: sp, curId: (o.currency && Number(o.currency.id)) || null });
+    }
+    cand.sort(function (a, b) { return a.v - b.v; });
+    var picks = [], need = need0, cost = 0;
+    for (var k = 0; k < cand.length && need > 1e-9; k++) {
+      var c = cand[k];
+      var amt = Math.min(c.sp, need);
+      if (amt <= 0) continue;
+      picks.push({ offerId: c.id, itemId: c.itemId, q: c.q, value: c.v, amount: amt });
+      cost += c.v * amt;
+      need -= amt;
+    }
+    var curId = cand.length && cand[0].curId ? String(cand[0].curId) : String(loc.currencyId);
+    var res = {
+      ok: need <= 1e-9, code: need <= 1e-9 ? 'E_PICK_OK' : 'E_PICK_SHORT_SUPPLY',
+      countryId: cid, curId: curId, qty: need0, picks: picks,
+      costLocal: Math.round(cost * 10000) / 10000, missing: Math.round(need * 10000) / 10000,
+      unitAvg: picks.length ? Math.round((cost / (need0 - need)) * 10000) / 10000 : null
+    };
+    log(res.ok ? 'info' : 'warn', 'PICK', '凑单：item ' + ids.join('/') + ' 要 ' + need0 + ' 件 → ' + picks.length + ' 张挂单，均价 ' + fmtNum(res.unitAvg) + ' ' + (res.curId === '17' ? 'PLN' : '币种' + res.curId) + '，合计 ' + fmtNum(res.costLocal) + (res.ok ? '' : '（还差 ' + res.missing + ' 件，货不够）'));
+    return res;
+  }
+  // 战役动作链第一格：BUY_WEAPON（Military #2「Buy 10 ground weapons」）
+  //   地面武器 = item 8(Q1)/9(Q2)/10(Q3)/11(Q4)/12(Q5)；空中武器另算（20-24），按任务 data2 判
+  var QUEST_WEAPON_IDS = { weapons: [8, 9, 10, 11, 12], 'ground weapons': [8, 9, 10, 11, 12], aircraft: [20, 21, 22, 23, 24] };
+  async function questBuyByType(onlyType) {
+    var resp = await rawFetch(API + '/quests/paths', {
+      method: 'GET', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' }
+    });
+    var j = await resp.json();
+    var paths = (j && j.data && j.data.paths) || [];
+    var q = null, pathName = '';
+    for (var i = 0; i < paths.length && !q; i++) {
+      var p = paths[i] || {};
+      if (String(p.category) === 'POLITICAL') continue;      // Human 口径：政治战役不做
+      var list = p.quests || [];
+      for (var k = 0; k < list.length; k++) {
+        var x = list[k] || {};
+        if (!x.is_unlocked) continue;
+        // 2026-12-06：战役是线性推进，已完成的格子仍挂着 is_unlocked，不跳过就会一直重复做同一格
+        var xpr = x.progress || {};
+        if (x.is_completed === true) continue;
+        if (Number(xpr.required) > 0 && Number(xpr.current) >= Number(xpr.required)) continue;
+        if (onlyType && String(x.type) !== String(onlyType)) continue;
+        q = x; pathName = p.name || p.category; break;
+      }
+    }
+    if (!q) return { ok: false, code: 'E_QUEST_NONE' };
+    var pr = q.progress || {};
+    var need = Number(q.value) - Number(pr.current || 0);
+    var tag = String(q.data2 || 'weapons').toLowerCase();
+    var ids = QUEST_WEAPON_IDS[tag] || QUEST_WEAPON_IDS.weapons;
+    var out = { ok: true, quest: { id: q.id, name: q.name, type: q.type, value: q.value, data2: q.data2, path: pathName }, need: need, itemIds: ids };
+    if (!(need > 0)) { out.code = 'E_QUEST_ALREADY_DONE'; return out; }
+    var pick = await purchaseCheapest(ids, need, {});
+    out.pick = pick;
+    if (!pick.ok) { out.ok = false; out.code = pick.code; return out; }
+    var fund = await fundForLocalCost(pick.costLocal, '战役#' + q.id + ' 买 ' + need + ' 件');
+    out.fund = fund;
+    if (!fund.ok) { out.ok = false; out.code = fund.code; return out; }
+    if (!(cfg.p1 && cfg.p1.liveWrites === true)) {
+      out.code = 'E_QUEST_DRYRUN';
+      log('info', 'QUEST', '（dry-run）战役#' + q.id + ' 会买 ' + need + ' 件，合计 ' + fmtNum(pick.costLocal) + ' 本币；写开关没开，不下单');
+      return out;
+    }
+    var wasLive = !!(cfg.p2x && cfg.p2x.live);
+    if (cfg.p2x) cfg.p2x.live = true;
+    var bought = 0, spent = 0, fails = [];
+    try {
+      for (var b = 0; b < pick.picks.length; b++) {
+        var pk = pick.picks[b];
+        var r = await p2xBuy({ type: pk.itemId, quality: pk.q, rate: pk.value, amount: pk.amount, offerId: pk.offerId, preBalance: null });
+        if (r && r.ok) { bought += pk.amount; spent += pk.value * pk.amount; }
+        else { fails.push({ offerId: pk.offerId, code: (r && (r.code || r.reason)) || 'unknown' }); if (r && r.code === 'PAUSED_406') break; }
+      }
+    } finally { if (cfg.p2x) cfg.p2x.live = wasLive; }
+    out.bought = bought; out.spent = Math.round(spent * 10000) / 10000; out.fails = fails;
+    log(bought > 0 ? 'ok' : 'warn', 'QUEST', '战役#' + q.id + '：买到 ' + bought + '/' + need + ' 件，花 ' + fmtNum(out.spent) + ' 本币');
+    try {
+      var resp2 = await rawFetch(API + '/quests/paths', { method: 'GET', credentials: 'omit', cache: 'no-store', headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' } });
+      var j2 = await resp2.json();
+      var p2 = (j2 && j2.data && j2.data.paths) || [];
+      for (var m = 0; m < p2.length; m++) {
+        var ls = (p2[m] && p2[m].quests) || [];
+        for (var n = 0; n < ls.length; n++) { if (Number(ls[n].id) === Number(q.id)) { out.progress = { current: (ls[n].progress || {}).current, required: (ls[n].progress || {}).required }; } }
+      }
+    } catch (e) { }
+    out.code = 'E_QUEST_BUY_OK';
+    return out;
+  }
+  async function questBuyWeapon() { return questBuyByType('BUY_WEAPON'); }
+
   async function fxEnsureLocal(curId, needLocal) {
     var need = Number(needLocal);
     if (!isFinite(need) || need <= 0) return { ok: true, code: 'E_FX_NO_NEED' };
@@ -4860,7 +5080,8 @@ function buildPurchaseRows(input) {
     AUTO.running = true; AUTO.startedAt = autoNow(); AUTO.code = ''; AUTO.note = '';
     AUTO.trained = 0; AUTO.donated = 0; AUTO.foods = 0; AUTO.medics = 0; AUTO.claims = 0; AUTO.beats = 0;
     AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
-    AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
+          AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
+          AUTO.questActed = false; // 2026-12-06 战役动作：每轮最多做一次
     try {
       autoMark('login');
       var sess = autoSessionBearer();
@@ -5013,6 +5234,18 @@ function buildPurchaseRows(input) {
         // 2026-12-06 Human：开关打开就默认扫一遍并领掉已完成的，不再需要点按钮
         try { qr = await questScan(true); if (qr && qr.claimed) AUTO.claims += qr.claimed; } catch (e) { log('warn', '战役', '扫/领失败（继续跑）：' + ((e && e.message) || e)); }
         try { if (!(cfg.ui && cfg.ui.dailyAuto === false)) await dailyScan(true); } catch (e) { }
+        // 2026-12-06 Human：战役动作链（第一格 BUY_WEAPON）。一轮最多做一次，失败不打断练级。
+        try {
+          if (cfg.ui && cfg.ui.questActions === true && !AUTO.questActed) {
+            var qb = await questBuyByType('BUY_WEAPON');
+            AUTO.questActed = true;
+            if (qb && qb.ok && qb.bought > 0) {
+              log('ok', 'QUEST', '战役#' + qb.quest.id + '：买到 ' + qb.bought + ' 件（花 ' + fmtNum(qb.spent) + ' 本币），进度 ' + ((qb.progress && qb.progress.current) || '?') + '/' + qb.quest.value);
+            } else if (qb && qb.quest) {
+              log('info', 'QUEST', '战役#' + qb.quest.id + ' 这轮没买成：' + (qb.code || 'unknown'));
+            }
+          }
+        } catch (e) { }
       }
 
       var note = '训练 ' + AUTO.trained + ' 次／面包 ' + AUTO.foods + ' 个／医疗包 ' + AUTO.medics + ' 个／领奖 ' + AUTO.claims + ' 个';
@@ -7354,6 +7587,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     releaseRiskLock: releaseRiskLock,
     confirmIp: confirmIp,
     mount: mountPanel,
+    p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
       restock: { fly: restockCrossCountryProbe },
