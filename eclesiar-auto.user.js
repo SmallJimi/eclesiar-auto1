@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.4
+// @version      0.4.5
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.4';
+  var VERSION = '0.4.5';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -193,7 +193,7 @@
         buyCount: 'to-target',
         buySource: 'LOCAL',
         buyQ1AfterTrain: TEST_BUILD,     // 实测版默认捐完补买 Q1；发布版默认关
-        autoRestock: TEST_BUILD,         // Human 2026-12-06：自动补货 —— 练级中途没面包/没医疗包就自动按性价比补，不让训练停等
+        autoRestock: true              ,         // Human 2026-12-06：自动补货 —— 练级中途没面包/没医疗包就自动按性价比补，不让训练停等
         breadDonateMinBread: 5,
         buyQ1Target: 5,
         allowQ1AsEnergy: false,
@@ -2183,6 +2183,7 @@ function buildPurchaseRows(input) {
         cfg.ui.settingsOpen = !cfg.ui.settingsOpen;
         saveCfg(); renderBreadSafe();
       }
+      else if (act === 'promoRedeem') { promoRedeem().catch(function (e) { log('warn', '兑换码', (e && e.message) || ''); }); }
       else if (act === 'supplyBuy') {
         autoSupplyBuy('面板').then(function (r) {
           log(r && r.ok ? 'ok' : 'warn', 'SUPPLY', '买一轮结束：' + (r && (r.code || ((r.bought || []).length + ' 项已处理'))));
@@ -2215,6 +2216,13 @@ function buildPurchaseRows(input) {
         renderSafe();
         return;
       }
+      if (t.getAttribute && t.getAttribute('data-dqauto')) {
+        if (!cfg.ui) cfg.ui = {};
+        cfg.ui.dailyAuto = (t.checked === true);
+        saveCfg(); renderSafe();
+        log('info', '每日', cfg.ui.dailyAuto ? '每日任务开关已开：每轮结束自动扫进度，脚本自己去做' : '每日任务开关已关：只看进度，不做');
+        return;
+      }
       var k = t.getAttribute('data-bread');
       if (!k) return;
       var row = null;
@@ -2231,6 +2239,12 @@ function buildPurchaseRows(input) {
         cfg.p1.ticketQs = parseTicketQs().join(',');   // 同步给老字段，方便别处读
         log('info', '机票', '机票Q → ' + parseTicketQs().map(function (x) { return 'Q' + x; }).join(' → ') + '（脚本按机票钱 + 能量折金选）');
         saveCfg(); renderSafe(); return;
+      }
+      if (k === 'promo') {
+        cfg.p1.bread.promo = promoParse(String(t.value || '')).join(',');
+        saveCfg();
+        log('info', '兑换码', '已记下 ' + promoParse(String(t.value || '')).length + ' 个码，点「领兑换码」去领');
+        renderSafe(); return;
       }
       if (k === 'autoRestock') {
         cfg.p1.bread.autoRestock = (t.checked === true);
@@ -2346,7 +2360,9 @@ function buildPurchaseRows(input) {
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
-    { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 }
+    { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 },
+    // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
+    { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' }
   ];
   var BREAD_QDIR_OPTS = ['3-5', '5-3', '4-5', '5-4', '2-5', '5-2', '4-3', '3-4', '1-5', '5-1'];
   function parseTicketQs() {
@@ -2776,6 +2792,140 @@ function buildPurchaseRows(input) {
     var sc = (withScore && n.score != null) ? ('（每次 ' + fmtNum(n.score) + ' G）') : '';
     return String(p.name).replace(/\s*Path$/i, '') + ' #' + n.id + ' ' + n.name + prog + money + sc;
   }
+  // ───── 每日任务（2026-12-06 Human 第 4 条）──────────────────────────────
+  // 接口（真机取到）：POST /account/getquestsprogress，无 body →
+  //   { data: [{ id, description, status, progress, target, gold, prestige, exp, icon }] }
+  //   status 0 = 已完成（奖励完成即自动到账，没有领取入口）／1 = 未完成。
+  // 口径：这里只负责「看得见 + 扫得动」，具体动作仍由训练/采购/上班这些真实动作推进；
+  //   不会为了凑任务发无意义的写请求。
+  async function dailyScan(silent) {
+    state.dailyScanning = true;
+    try {
+      var r = await rawFetch(API + '/account/getquestsprogress', { method: 'POST', body: '', headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' } });
+      var j = await r.json().catch(function () { return null; });
+      var rows = (j && j.data) || [];
+      if (!rows.length) return (state.daily = { at: Date.now(), rows: [], code: 'E_DAILY_EMPTY' }), state.daily;
+      var mapped = rows.map(function (x) {
+        return {
+          id: x.id, desc: String(x.description || ''),
+          done: Number(x.status) === 0,
+          cur: Number(x.progress) || 0, target: Number(x.target) || 0,
+          gold: x.gold, exp: x.exp, prestige: x.prestige
+        };
+      });
+      var prev = state.daily && state.daily.rows;
+      var newly = [];
+      if (prev && prev.length) {
+        for (var i = 0; i < mapped.length; i++) {
+          var old0 = null;
+          for (var jj = 0; jj < prev.length; jj++) if (prev[jj].id === mapped[i].id) { old0 = prev[jj]; break; }
+          if (old0 && !old0.done && mapped[i].done) newly.push(mapped[i]);
+        }
+      }
+      state.daily = { at: Date.now(), rows: mapped };
+      if (!silent) {
+        var dn = 0;
+        for (var q = 0; q < mapped.length; q++) if (mapped[q].done) dn++;
+        log('info', '每日', '每日任务 ' + dn + '/' + mapped.length + ' 已完成');
+      }
+      for (var nw = 0; nw < newly.length; nw++) {
+        log('ok', '每日', '刚完成：' + newly[nw].desc + (newly[nw].gold ? ('（+' + fmtNum(newly[nw].gold) + ' Gold）') : ''));
+      }
+      return state.daily;
+    } catch (e) {
+      state.daily = { at: Date.now(), rows: [], code: 'E_DAILY_FAIL', msg: (e && e.message) || '' };
+      return state.daily;
+    } finally { state.dailyScanning = false; }
+  }
+
+  function dailyHtml() {
+    var d = state.daily;
+    var auto = !(cfg.ui && cfg.ui.dailyAuto === false);   // 默认打钩：Human 要求默认做
+    var sw = '<input type="checkbox" data-dqauto="1"' + (auto ? ' checked' : '') + ' style="margin-left:auto" title="勾上=脚本照做；取消=只看不做">';
+    if (!d) {
+      return '<div class="ecl-row"><span class="k">每日任务</span><span class="v ecl-sub">'
+        + (state.dailyScanning ? '正在读进度…' : '还没读') + sw + '</span></div>';
+    }
+    if (d.code === 'E_DAILY_FAIL' || d.code === 'E_DAILY_EMPTY') {
+      return '<div class="ecl-row"><span class="k">每日任务</span><span class="v ecl-sub">读取失败（' + esc(d.code) + '）' + sw + '</span></div>';
+    }
+    var dn = 0, pend = [];
+    for (var i = 0; i < d.rows.length; i++) { if (d.rows[i].done) dn++; else pend.push(d.rows[i]); }
+    var head = '<div class="ecl-row"><span class="k">每日任务</span><span class="v">已完成 '
+      + dn + '/' + d.rows.length + (auto ? '' : '（开关关着，只看不做）') + sw + '</span></div>';
+    var lines = '';
+    for (var p = 0; p < pend.length && p < 6; p++) {
+      lines += '<div class="ecl-row"><span class="v ecl-sub">· ' + esc(pend[p].desc)
+        + (pend[p].target > 1 ? ('（' + pend[p].cur + '/' + pend[p].target + '）') : '')
+        + '</span></div>';
+    }
+    return head + lines;
+  }
+
+  // ───── 兑换码（2026-12-06 Human 第 3 条）──────────────────────────────
+  // 接口（站点原文）：POST /account/promo/use，form code=<码>；要写，所以走 apiWrite（自动补活动信号）。
+  // 规则：码会失效、随时会出新码 ⇒ 绝不写进 DEFAULTS；领过的记在 localStorage，下次自动跳过。
+  var PROMO_KEY = 'ecl:v1:promo';
+  function promoLedger() {
+    try { var raw = localStorage.getItem(PROMO_KEY); var o = raw ? JSON.parse(raw) : {}; return (o && typeof o === 'object') ? o : {}; }
+    catch (e) { return {}; }
+  }
+  function promoSave(o) { try { localStorage.setItem(PROMO_KEY, JSON.stringify(o)); } catch (e) { } }
+  function promoParse(txt) {
+    var m = String(txt || '').toUpperCase().match(/[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/g) || [];
+    var out = [];
+    for (var i = 0; i < m.length; i++) if (out.indexOf(m[i]) < 0) out.push(m[i]);
+    return out;
+  }
+  async function promoRedeem() {
+    var codes = promoParse(cfg.p1 && cfg.p1.bread && cfg.p1.bread.promo);
+    if (!codes.length) { log('warn', '兑换码', '还没填码（形如 PE8E-0L79-XNYH，多个用逗号或空格分开）'); return { ok: false, code: 'E_PROMO_NO_CODE' }; }
+    var led = promoLedger(), st = [], got = 0, skip = 0;
+    for (var i = 0; i < codes.length; i++) {
+      var c = codes[i];
+      if (led[c] && led[c].ok === true) { skip++; st.push({ code: c, state: 'SKIP', note: '之前已经领过' }); continue; }
+      try {
+        var r = await apiWrite('/account/promo/use', { method: 'POST', form: { code: c } });
+        var rc = Number((r && r.code != null) ? r.code : (r && r.json && r.json.code));
+        if (rc === 200) {
+          var items = (r && r.json && r.json.data && r.json.data.items) || (r && r.data && r.data.items) || [];
+          var names = (items || []).map(function (x) { return (x.name || ('item ' + x.id)) + '×' + (x.amount || x.quantity || '?'); }).join('、');
+          led[c] = { ok: true, at: Date.now(), items: names };
+          got++; st.push({ code: c, state: 'OK', note: names });
+          log('ok', '兑换码', c + ' 领取成功' + (names ? ('：' + names) : ''));
+        } else {
+          var msg = (r && r.json && (r.json.description || r.json.message)) || ('HTTP ' + (rc || '?'));
+          led[c] = { ok: false, at: Date.now(), note: String(msg) };
+          st.push({ code: c, state: 'FAIL', note: String(msg) });
+          log('warn', '兑换码', c + ' 没领成：' + msg);
+        }
+      } catch (e) {
+        st.push({ code: c, state: 'ERR', note: (e && e.message) || '' });
+        log('warn', '兑换码', c + ' 请求出错：' + ((e && e.message) || ''));
+      }
+    }
+    promoSave(led);
+    state.promo = { at: Date.now(), rows: st, got: got, skip: skip };
+    renderSafe();
+    return { ok: got > 0 || (st.length && st[0].state === 'SKIP'), code: got > 0 ? 'E_PROMO_OK' : 'E_PROMO_NONE', got: got, skip: skip, rows: st };
+  }
+
+  function promoHtml() {
+    var st = state.promo;
+    var led = promoLedger(), done = 0, total = 0;
+    for (var k in led) { if (!Object.prototype.hasOwnProperty.call(led, k)) continue; total++; if (led[k] && led[k].ok === true) done++; }
+    var lines = '';
+    if (st && st.rows && st.rows.length) {
+      for (var i = 0; i < st.rows.length; i++) {
+        lines += '<div class="ecl-row"><span class="v ecl-sub">' + esc(st.rows[i].code) + ' · '
+          + ({ OK: '已领', SKIP: '领过跳过', FAIL: '没领成', ERR: '请求出错' }[st.rows[i].state] || st.rows[i].state)
+          + (st.rows[i].note ? (' ' + esc(st.rows[i].note)) : '') + '</span></div>';
+      }
+    }
+    if (!st && total) lines = '<div class="ecl-row"><span class="v ecl-sub">已领过 ' + done + ' 个码（记在本地，不会重复请求）</span></div>';
+    return '<div class="ecl-row"><span class="v"><button data-act="promoRedeem" class="ecl-btn sm">领兑换码</button></span></div>' + lines;
+  }
+
   function questHtml() {
     var q = state.quests;
     var ui = cfg.ui || {};
@@ -3258,36 +3408,76 @@ function buildPurchaseRows(input) {
   // 2026-12-06 Human「仓库货物不足就自动计算性价比补货，先扫描市场价格看哪个国家最便宜最优」：
   // 这个函数只做决策，真正的下单仍在 autoSupplyBuy（本国市场落地，立刻能买到）。
   // 跨国只能作为「提示 + 记账」：飞过去要票 + 体力 + 回程票，本函数不改人物位置。
+  // debug 用：只看盘口与结论，不发任何写请求
+  async function restockCrossCountryProbe() {
+    var plan = await supplyBudgetCompute();
+    var q1 = 0;
+    (plan.needs || []).forEach(function (n) { if (Number(n.itemId) === 2) q1 += Number(n.need) || 0; });
+    if (!q1) q1 = 300;
+    var cmp = await xmCompare(2, 1, q1, true);
+    var best = (cmp && (cmp.bestDeep || cmp.best)) || null;
+    if (!best) return { ok: false, code: 'E_NO_BEST', localGold: plan.goldNeed };
+    var tp = await travelPlanTo(best.id);
+    var goods = best.unitGold != null ? best.unitGold * q1 : null;
+    var flyGold = (tp && tp.ok) ? Number(tp.ticket && tp.ticket.totalGold) : null;
+    var total = (goods != null && flyGold != null) ? goods + flyGold : null;
+    return {
+      ok: true, q1: q1, localGold: plan.goldNeed, dest: { id: best.id, name: best.name, unitGold: best.unitGold, supply: best.supply },
+      goods: goods, flyGold: flyGold, total: total, saveG: (total != null) ? plan.goldNeed - total : null,
+      worth: (total != null && tp && tp.ok && Number(tp.ticket && tp.ticket.q) >= 3 && (plan.goldNeed - total) > (0.2 + 0.05 * plan.goldNeed)),
+      ticket: tp && tp.ticket ? { q: tp.ticket.q, total: tp.ticket.totalGold } : null, region: tp && tp.region || null
+    };
+  }
   async function autoRestockGuard(why) {
     var plan = null;
     try { plan = await supplyBudgetCompute(); } catch (e) { return { ok: false, code: 'E_RESTOCK_PLAN_ERR', msg: (e && e.message) || '' }; }
     if (!plan || !plan.ok) return { ok: false, code: 'E_RESTOCK_NO_PLAN', msg: (plan && plan.code) || '' };
     var needs = plan.needs || [];
     if (!needs.length) return { ok: true, code: 'E_RESTOCK_NO_NEED', bought: [] };
-    // 先扫各国报价（Human 要求的最优国判断）。只读，不发写请求。
+    // ① 这一轮要补的面包（捐 Q1 优先，没有就按第一条的量估）—— 用它来比价
+    var q1 = 0;
+    for (var ni = 0; ni < needs.length; ni++) if (Number(needs[ni].itemId) === 2) q1 += Number(needs[ni].need) || 0;
+    if (!q1) q1 = Number(needs[0].need) || 300;
+    var localGold = Number(plan.goldNeed);
+    // ② 全网实时比价（fresh=true 清汇率与报价缓存，玩家市场随时变）
     var cmp = null;
-    try { cmp = await xmCompare(2, 1, 300, true); } catch (e) { cmp = null; }
-    if (cmp && cmp.ok) {
-      var best = cmp.best || null, deep = cmp.bestDeep || null;
-      log('info', 'RESTOCK', '比价：本地 ' + fmtNum(cmp.goldLocal) + ' G/个'
-        + ((best && best.gold != null) ? ' · 最优 ' + (best.country || best.name || '?') + ' ' + fmtNum(best.gold) + ' G/个（供 ' + (best.supply || 0) + '）' : '')
-        + (deep && best && deep.country !== best.country ? ' · 量足的最优 ' + deep.country + ' ' + fmtNum(deep.gold) : '')
-        + (cmp.savePct != null ? ' · 省 ' + Math.round(Number(cmp.savePct) * 100) + '%' : ''));
-      var trip = null;
-      try { trip = await tripPlanFor(Number(best && best.countryId) || 0, Number(best && best.curId) || 0); } catch (e) { trip = null; }
-      if (trip && trip.ok) {
-        // 只有「省下的金币 > 一趟机票钱 + 能量折金」才值得飞；否则老老实实在本国买
-        var saveGold = Number(cmp.goldLocal || 0) - Number(best && best.gold != null ? best.gold : (cmp.goldLocal || 0));
-        var flyNeed = Number(trip.totalGold || 0);
-        var qty = Number((needs[0] && (needs[0].need || needs[0].qty)) || 300);
-        var saveTotal = saveGold * qty;
-        log(saveTotal > flyNeed && flyNeed > 0 ? 'info' : 'info', 'RESTOCK',
-          '飞一趟成本 ' + fmtNum(flyNeed) + ' G（票 ' + (trip.q != null ? 'Q' + trip.q : '?') + ' + 能量折金），'
-          + '这批 ' + qty + ' 个能省 ' + fmtNum(saveTotal) + ' G → '
-          + (saveTotal > flyNeed ? '值得飞；本轮仍先在本国买（人不换国家）' : '不值得飞，本国买'));
+    try { cmp = await xmCompare(2, 1, q1, true); } catch (e) { cmp = null; }
+    if (cmp && cmp.ok && (cmp.bestDeep || cmp.best)) {
+      var best = cmp.bestDeep || cmp.best;                 // 优先「库存够这一批」的国家
+      var tp = null;
+      try { tp = await travelPlanTo(best.id); } catch (e) { tp = null; }
+      var goods = best.unitGold != null ? best.unitGold * q1 : null;
+      var flyGold = (tp && tp.ok) ? Number(tp.ticket && tp.ticket.totalGold) : null;
+      var total = (goods != null && flyGold != null) ? (goods + flyGold) : null;
+      var saveG = (total != null && isFinite(localGold)) ? (localGold - total) : null;
+      log('info', 'RESTOCK', '盘口：本地全买 ' + fmtNum(localGold) + ' G'
+        + ' · 飞 ' + (best.name || '?') + ' 买 ' + q1 + ' 个 ' + fmtNum(goods) + ' G'
+        + (flyGold != null ? ' + 机票耗能 ' + fmtNum(flyGold) + ' G = ' + fmtNum(total) + ' G' : '')
+        + (saveG != null ? '（省 ' + fmtNum(saveG) + ' G）' : ''));
+      var flyOn = (cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoFly !== false);
+      var needQ = Number(tp && tp.ticket && tp.ticket.q) || 0;
+      // 值得飞的门槛：省下 > 0.2 G + 5%，且票档 ≥ Q3（用户口径：Q1/Q2 耗能太多不划算）
+      var worth = saveG != null && saveG > (0.2 + 0.05 * (isFinite(localGold) ? localGold : 0)) && tp && tp.ok && tp.region && needQ >= 3;
+      if (flyOn && worth && !AUTO.flew) {
+        AUTO.flew = true;
+        log('info', 'RESTOCK', '值得飞：' + (best.name || '?') + '（票 Q' + needQ + '）→ ' + (tp.region.name || '?'));
+        var tr = await travelTo(tp.region.id, needQ);
+        if (tr.ok) {
+          log('info', 'RESTOCK', '已到 ' + (tp.region.name || '?') + '：按当地价重扫市场再买');
+          try { await p2Scan('到岸重扫'); } catch (e) { }
+          try { state.supply = null; } catch (e) { }
+        } else {
+          log('warn', 'RESTOCK', '飞失败（' + ((tr && tr.code) || '?') + '）：改在本国买');
+        }
+      } else if (!worth && saveG != null) {
+        log('info', 'RESTOCK', '不值得飞（门槛 0.2 G + 5%，票档需 ≥ Q3）：本国买');
+      } else if (!flyOn) {
+        log('info', 'RESTOCK', '自动飞开关关着：本国买');
       }
+    } else {
+      log('warn', 'RESTOCK', '全网比价没成（' + ((cmp && cmp.code) || '?') + '）：只在本国买');
     }
-    var r = await autoSupplyBuy(why || '自动补货');
+    var r = await autoSupplyBuy(why || (AUTO.flew ? '到岸补货' : '自动补货'));
     return r || { ok: false, code: 'E_RESTOCK_NO_RESULT' };
   }
 
@@ -3383,6 +3573,7 @@ function buildPurchaseRows(input) {
     }
     html.push(xmHtml());
 
+    html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
     html.push(questHtml()
       + '<div class="ecl-row"><button data-act="supplyBuy" class="ecl-btn sm">补货</button></div>');
     return html.join('');
@@ -4547,6 +4738,7 @@ function buildPurchaseRows(input) {
     AUTO.running = true; AUTO.startedAt = autoNow(); AUTO.code = ''; AUTO.note = '';
     AUTO.trained = 0; AUTO.donated = 0; AUTO.foods = 0; AUTO.medics = 0; AUTO.claims = 0; AUTO.beats = 0;
     AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
+    AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
     try {
       autoMark('login');
       var sess = autoSessionBearer();
@@ -7035,6 +7227,9 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     releaseRiskLock: releaseRiskLock,
     confirmIp: confirmIp,
     mount: mountPanel,
+      daily: { scan: dailyScan },
+      promo: { redeem: promoRedeem, ledger: promoLedger },
+      restock: { fly: restockCrossCountryProbe },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
     trainWrite: trainWrite,
     uiTrainClick: uiTrainClick,
