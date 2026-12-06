@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.24
+// @version      0.5.25
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.24';
+  var VERSION = '0.5.25';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2349,9 +2349,19 @@ function buildPurchaseRows(input) {
         var gw2 = t.getAttribute('data-gsw');
         if (gw2 === 'mine') cfg.ui.autoMine = !!t.checked;
         if (gw2 === 'courier') cfg.ui.autoCourier = !!t.checked;
+        if (t.checked) goldEnsureOrder(gw2); else goldForgetOrder(gw2);
+        var gwName = (gw2 === 'mine' ? '挖金矿' : '快递任务');
+        if (t.checked && AUTO.running) {
+          // 2026-12-06 Human：赚金币开关一开，练级模式自动停——两个模式二选一
+          try { autoStop('E_GOLD_MODE_ON', '赚金币开关「' + gwName + '」打开了：练级模式已自动停止（两个模式二选一）'); } catch (e) { }
+          AUTO.running = false;
+          log('info', '模式', '赚金币「' + gwName + '」打开 → 练级模式自动停止（两个模式二选一）');
+        }
         try { saveCfg(); } catch (e) { }
-        log('info', '模式', (gw2 === 'mine' ? '挖金矿' : '快递任务') + (t.checked ? '自动做：开' : '自动做：关（只算不写）'));
+        log('info', '模式', gwName + (t.checked ? '自动做：开' : '自动做：关（只算不写）'));
         try { renderGoldSec(); } catch (e) { }
+        try { renderViewSw(); } catch (e) { }
+        try { syncRunBtn(); } catch (e) { }
         return;
       }
       var k = t.getAttribute('data-bread');
@@ -3462,7 +3472,7 @@ function buildPurchaseRows(input) {
   async function tripCostTo(countryId) {
     if (!countryId) return { ok: false, code: 'E_TRIP_NO_TARGET' };
     try {
-      var tp = await tripPlanTo(countryId);
+      var tp = await travelPlanTo(countryId);  // 2026-12-06：原来写成不存在的 tripPlanTo，静默 ReferenceError
       if (!tp || !tp.ok) return { ok: false, code: (tp && tp.code) || 'E_TRIP_FAIL', raw: tp };
       return { ok: true, q: tp.ticket.q, totalGold: Number(tp.ticket.totalGold), ticketGold: Number(tp.ticket.ticketGold), energyGold: Number(tp.ticket.energyGold), region: tp.region, country: tp.country };
     } catch (e) { return { ok: false, code: 'E_TRIP_ERR', note: String(e && e.message || e) }; }
@@ -3570,6 +3580,11 @@ function buildPurchaseRows(input) {
     return { ok: false, code: 'E_TICKET_NO_OFFER', need: n, note: '试过的票档都没挂单：' + tried.join(' / ') };
   }
   async function goldRunOnce() {
+    // 2026-12-06 Human：两个模式二选一——练级模式正在跑时，赚金币功能不动手
+    if (AUTO.running) {
+      log('info', '模式', '练级模式正在跑，赚金币这一轮不动手（两个模式二选一）');
+      return { ok: false, code: 'E_LEVEL_MODE_RUNNING', note: '练级模式正在运行' };
+    }
     var p = await minePlan();
     var c = await courierScan();
     var needTrips = 0;
@@ -5368,6 +5383,38 @@ function buildPurchaseRows(input) {
     try { renderViewSw(); } catch (e) { }
     try { renderGoldSec(); } catch (e) { }
   }
+  // 2026-12-06 Human：赚金币模式里两个功能的先后＝「先打开的开关」排第一
+  // 2026-12-06 Human：顺序＝打开开关的先后，先打开的在最前面；关掉就从队列里移出
+  function goldOrderList() {
+    cfg.ui = cfg.ui || {};
+    var list = cfg.ui.goldOrder;
+    return (list && list.length) ? list.slice(0) : [];
+  }
+  function goldOrderOn() {
+    var list = goldOrderList();
+    var has = { mine: !!(cfg.ui && cfg.ui.autoMine === true), courier: !!(cfg.ui && cfg.ui.autoCourier === true) };
+    var on = list.filter(function (x) { return has[x] === true; });
+    ['mine', 'courier'].forEach(function (x) { if (has[x] && on.indexOf(x) < 0) on.push(x); });
+    return on;
+  }
+  function goldOrderText() {
+    var lab = { mine: '挖金矿', courier: '快递任务' };
+    var on = goldOrderOn();
+    if (!on.length) return '优先级：都关着';
+    return '优先级：' + on.map(function (x) { return lab[x]; }).join(' → ');
+  }
+  function goldEnsureOrder(key) {
+    cfg.ui = cfg.ui || {};
+    var list = goldOrderList();
+    if (list.indexOf(key) < 0) list.push(key);   // 后打开排后面
+    cfg.ui.goldOrder = list;
+  }
+  function goldForgetOrder(key) {
+    cfg.ui = cfg.ui || {};
+    var list = goldOrderList();
+    var i = list.indexOf(key);
+    if (i >= 0) { list.splice(i, 1); cfg.ui.goldOrder = list; }
+  }
   function renderViewSw() {
     var box = el.root.querySelector('.ecl-viewsw');
     if (!box) return;
@@ -5376,17 +5423,22 @@ function buildPurchaseRows(input) {
       box.innerHTML = '<div class="ecl-viewrow">'
         + '<button data-act="viewLevel" class="ecl-btn ecl-modebtn' + (goldModeOn() ? '' : ' primary') + '">练级模式</button>'
         + '<button data-act="viewGold" class="ecl-btn ecl-modebtn' + (goldModeOn() ? ' primary' : '') + '">赚金币模式</button>'
+        + '<div class="ecl-sub" style="flex-basis:100%;margin-top:2px">两个模式二选一：练级模式在练级，赚金币模式算挖矿/快递，同一时间只跑一个</div>'
         + '</div>';
     } else {
-      box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">← 返回</button><span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span></div>';
+      box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">← 返回</button>'
+        + '<span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span>'
+        + (v === 'gold' ? '<span class="ecl-sub ecl-prio" title="先打开开关的那个排第一：脚本按这个顺序干活">' + esc(goldOrderText()) + '</span>' : '')
+        + '</div>';
     }
   }
   function renderGoldSec() {
     var box = el.root.querySelector('.ecl-goldsec');
     if (!box) return;
     if (getView() !== 'gold') { box.innerHTML = ''; return; }
-    var am = !(cfg.ui && cfg.ui.autoMine === false);
-    var ac = !(cfg.ui && cfg.ui.autoCourier === false);
+    // 2026-12-06 Human：两个开关默认关闭，等用户自己开
+    var am = !!(cfg.ui && cfg.ui.autoMine === true);
+    var ac = !!(cfg.ui && cfg.ui.autoCourier === true);
     var hours = String((cfg.ui && cfg.ui.mineHours) || '');
     var tm = ticketMode();
     var tlo = Number(cfg.p1 && cfg.p1.ticketQMin) || 5;
@@ -5430,7 +5482,9 @@ function buildPurchaseRows(input) {
       + '<span class="ecl-sub" title="箭头＝优先级与范围：先看左边这档，没有再看右边那档">→</span>'
       + '<input type="text" data-gtq="max" value="' + esc(String(thi)) + '" style="width:2.6em;text-align:center" maxlength="1" inputmode="numeric" aria-label="最低档" title="最低可接受到哪一档（范围）：1-5">'
     ));
-    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('用票：' + (tm === 'auto' ? '脚本算着买' : '先啃库存') + ' · Q' + tlo + ' → Q' + thi + ' · 一次买齐' + (bulk ? '开' : '关')) + '</span></div>');
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('用票：' + (tm === 'auto' ? '脚本算着买' : '先啃库存里的票，不够再买')
+      + ' · 先用 Q' + tlo + '，没有再按箭头往下试到 Q' + thi
+      + '（左侧＝优先档，右侧＝最低可接受档）· 一次买齐' + (bulk ? '开' : '关')) + '</span></div>');
     // 导购：批注黄色（鲜艳），暂不开放
     rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-guide" style="margin-left:8px">待开发</span></div>');
     box.innerHTML = rows.join('');
@@ -6843,6 +6897,20 @@ function buildPurchaseRows(input) {
       autoStop('E_STOPPED_BY_USER', '人工停止');
       return { ok: true, code: 'E_STOPPED_BY_USER' };
     }
+    // 2026-12-06 Human：练级模式一启动，赚金币模式的开关自动关闭（两个模式二选一）
+    try {
+      if (!goldModeOn()) {
+        var hadGold = !!(cfg.ui && (cfg.ui.autoMine === true || cfg.ui.autoCourier === true));
+        if (hadGold) {
+          cfg.ui.autoMine = false;
+          cfg.ui.autoCourier = false;
+          saveCfg();
+          log('info', '模式', '练级模式启动 → 赚金币开关已自动关闭（两个模式二选一）');
+          try { renderGoldSec(); } catch (e) { }
+          try { renderViewSw(); } catch (e) { }
+        }
+      }
+    } catch (e) { }
     autoRunOnce();
     return { ok: true, started: true };
   }
@@ -6938,7 +7006,9 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-modebtn.primary{border-color:#3c6ea5;background:#1b3350}',
       '#ecl-auto-panel .ecl-goldbtn{color:#8ab4f8;border-color:#2f4d70}',
       '#ecl-auto-panel .ecl-viewrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+      '#ecl-auto-panel .ecl-prio{flex:0 0 auto;margin-left:auto;text-align:right;font-size:11px;color:#8b98a8}',
       /* 2026-12-06 Human：导购批注要黄色、鲜艳一点 */
+      '#ecl-auto-panel .ecl-goldbtn{flex:0 0 88px;width:88px;box-sizing:border-box;text-align:center;padding-left:0;padding-right:0}',
       '#ecl-auto-panel .ecl-guide{color:#ffcf3d;font-weight:600;font-size:12px}',
       '#ecl-auto-panel .ecl-gsel{background:#12151a;color:#d7dde5;border:1px solid #2b3038;border-radius:6px;padding:2px 4px;font-size:12px}',
       '#ecl-auto-panel .ecl-goldsec input[data-gmineh],#ecl-auto-panel .ecl-goldsec input[data-gtq]{background:#0d1013;color:#e3b341;border:1px solid #46505c;border-radius:6px;padding:2px 3px;font-size:12px;text-align:center}',
