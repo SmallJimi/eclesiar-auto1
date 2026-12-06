@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.10
+// @version      0.5.11
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.10';
+  var VERSION = '0.5.11';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2324,6 +2324,7 @@ function buildPurchaseRows(input) {
         log('info', 'AUTO', cfg.p1.autoResume ? '自动续跑已开启：补给见底后按恢复时刻自动再来一轮' : '自动续跑已关闭：补给见底就停，等你手动点「开始」');
         renderSafe(); return;
       }
+      if (k === 'writesSoftCap') { var ws = parseInt(String(t.value || '').replace(/[^0-9]/g, ''), 10); if (isFinite(ws) && ws > 0) cfg.p1.writesSoftCap = ws; else cfg.p1.writesSoftCap = 55; saveCfg(); renderBreadSafe(); return; }
       if (k === 'autoRestock') {
         cfg.p1.bread.autoRestock = (t.checked === true);
         saveCfg();
@@ -2598,7 +2599,8 @@ function buildPurchaseRows(input) {
     { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '留空＝有多少金币用多少（默认）；填 0＝这一轮完全不用金币；填数字＝这一轮最多花这么多金币。市场挂单按当地币结算，脚本会自动把金币换成当地币（括号里的黄色数字是当前 Gold 余额）' },
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
-    { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
+    { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量；到点自动排 20 分钟后续跑）' },
+  { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'autoResume', t: 'bool', label: '自动续跑', s: 1, hint: '补给见底（食物次数用完 / 没医疗包）时别一直停着：按服务端下一次恢复的时刻自动再来一轮（默认开）' },
@@ -4881,6 +4883,8 @@ function buildPurchaseRows(input) {
     MAX_ROUNDS: 200,           // 单轮循环上限，防死循环
     running: false, step: 'idle', code: '', note: '', startedAt: 0,
     trained: 0, donated: 0, foods: 0, medics: 0, claims: 0, beats: 0, lastBeatAt: 0,
+    writes: 0,        // 本轮已发写请求数（406 量化用）
+    donateRefillTried: false,  // 本轮捐面包补货只试一次
     breadBuyFails: 0, breadBuys: 0,
     allocs: 0, levelUps: 0, lastLevel: null,
     lastEnergy: null, lastMaxEnergy: null, timer: null,
@@ -5515,6 +5519,8 @@ function buildPurchaseRows(input) {
     AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
     AUTO.lastSoftStop = '';  // 2026-12-06 每轮开头清掉上一次的软停原因
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
+    AUTO.writes = 0;         // 写请求计数每轮清零
+    AUTO.donateRefillTried = false;
           AUTO.questActed = false; // 2026-12-06 战役动作：每轮最多做一次
     try {
       autoMark('login');
@@ -5569,7 +5575,38 @@ function buildPurchaseRows(input) {
         if (bars.energy >= AUTO.TRAIN_MIN_ENERGY) {
           var form = {};
           var useDonate = !!(donation && donation.ok && donation.have >= donation.need);
+          // 2026-12-06 用户口径：没吃的面包也能靠捐 Q1 升级，只要有体力就行。
+          // 捐 Q1 不占 food_limit（那是吃面包的额度），所以断货就地补货，别降级成 +2 白练。
+          if (!useDonate && !AUTO.donateRefillTried && AUTO.DONATE_ITEMID
+              && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true
+              && bars.energy >= AUTO.TRAIN_MIN_ENERGY) {
+            AUTO.donateRefillTried = true;
+            try {
+              log('info', 'AUTO', '捐面包断货（现有 ' + (donation ? donation.have : 0) + ' 个）：先补 Q1 再练');
+              var rf = await autoRestockGuard('捐面包断货：补 Q1');
+              if (rf && rf.bought && rf.bought.length) {
+                donation = autoDonationPlan(await apiRead('/training/overview', { method: 'GET' }).catch(function () { return null; }));
+              }
+            } catch (eRF) {
+              log('warn', 'AUTO', '捐面包补货失败（继续 base 训练）：' + ((eRF && eRF.message) || ''));
+            }
+          }
           if (useDonate) form.donation_item_id = donation.itemId;
+          // 2026-12-06 406 量化：老号 #64919 约 70 次写、新号 #65026 第 71→72 次写触发。
+          // 留 20% 余量，到软上限先停手，交给定时续跑，别把 406 撞出来。
+          var softW = Number(cfg.p1 && cfg.p1.writesSoftCap);
+          if (!isFinite(softW) || softW <= 0) softW = 55;
+          if (AUTO.writes >= softW) {
+            var waitMin = 20;
+            log('warn', 'AUTO', '写预算见底（已写 ' + AUTO.writes + ' 次，软上限 ' + softW + '）：先停 ' + waitMin + ' 分钟再续，避开 406');
+            if (AUTO.resumeTimer) { clearTimeout(AUTO.resumeTimer); AUTO.resumeTimer = null; }
+            AUTO.resumeTimer = setTimeout(function () {
+              AUTO.resumeTimer = null;
+              if (!AUTO.running) { try { autoToggle(); } catch (eT) { } }
+            }, waitMin * 60 * 1000);
+            return autoStop('E_WRITE_SOFT_CAP', '写预算见底（' + AUTO.writes + ' 次），已排 ' + waitMin + ' 分钟后继续');
+          }
+          AUTO.writes = (AUTO.writes || 0) + 1;
           try {
             var r = await trainWrite(form);
             AUTO.trained++;
