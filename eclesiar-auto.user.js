@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.3
+// @version      0.4.4
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.3';
+  var VERSION = '0.4.4';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3475,6 +3475,7 @@ function buildPurchaseRows(input) {
     var u = String((cfg && cfg.updateUrl) || UPDATE_URL);
     try {
       var urls = updateMirrors(u);
+      var origU = u;
       var txtRaw = '', picked = u, curBest = '';
       for (var ui = 0; ui < urls.length; ui++) {
         try {
@@ -3501,6 +3502,8 @@ function buildPurchaseRows(input) {
       var latest = String((j && (j.version || j.ver)) || '');
       // 2026-12-06：下载地址一律用「刚才真的取到内容的那一条」，避免脚本头里的占位 URL 把人拉到 404
       if (j && latest && (!j.url || /YOUR-ORG|YOUR-USER/.test(j.url))) j.url = u;
+      // 2026-12-06：正文是从镜像那取到的（raw 还在给旧版）时，下载也必须走同一个镜像，否则「查到新版、下到旧版」
+      if (j && latest && picked && picked !== origU) j.url = picked;
       state.update = { ok: true, latest: latest, url: (j && j.url) || '', notes: (j && j.notes) || '', at: now };
       if (latest && latest !== VERSION) log('info', '更新', '发现新版本 ' + latest + '（当前 ' + VERSION + '）：' + (j.notes || '') + ' → ' + (j.url || u));
       else log('info', '更新', '已是最新 ' + VERSION);
