@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.8
+// @version      0.4.9
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.8';
+  var VERSION = '0.4.9';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5097,19 +5097,19 @@ function buildPurchaseRows(input) {
       'background:rgba(16,18,22,.96);color:#d7dde5;border:1px solid #2b3038;border-radius:10px;',
       'font:12px/1.55 -apple-system,"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.45);overflow:hidden}',
       '#ecl-auto-panel *{box-sizing:border-box}',
-      '#ecl-auto-panel .ecl-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 6px;background:#1b1f26;border-bottom:1px solid #2b3038;cursor:move;user-select:none;touch-action:none}',
-      '#ecl-auto-panel .ecl-title{font-size:12px;font-weight:600;letter-spacing:0;line-height:1.2;white-space:nowrap}',
+      '#ecl-auto-panel .ecl-head{display:flex;align-items:center;justify-content:flex-start;gap:6px;padding:8px 10px;width:fit-content;box-sizing:border-box;background:#1b1f26;border-bottom:1px solid #2b3038;border-radius:8px 8px 0 0;cursor:move;user-select:none;touch-action:none}',
+      '#ecl-auto-panel .ecl-title{font-size:14px;font-weight:600;letter-spacing:0;line-height:1.3;white-space:nowrap}',
       '#ecl-auto-panel .ecl-title b{font-weight:400;color:#8b949e;margin-left:4px}',
-      '#ecl-auto-panel .ecl-title i{font-style:normal;font-size:9px;line-height:1.6;color:#3fb950;border:1px solid #2a4a33;border-radius:3px;padding:0 3px;margin-left:4px}',
+      '#ecl-auto-panel .ecl-title i{font-style:normal;font-size:10px;line-height:1.7;color:#3fb950;border:1px solid #2a4a33;border-radius:3px;padding:0 4px;margin-left:6px}',
       '#ecl-auto-panel .ecl-headright{display:flex;align-items:center;gap:6px}',
-      '#ecl-auto-panel .ecl-collapse{width:16px;height:16px;line-height:13px;font-size:11px;text-align:center;background:#252a33;color:#c9d1d9;border:1px solid #333a45;border-radius:4px;cursor:pointer;padding:0}',
-      '#ecl-auto-panel .ecl-sw{position:relative;display:inline-block;width:26px;height:14px;cursor:pointer}',
+      '#ecl-auto-panel .ecl-collapse{width:20px;height:20px;line-height:16px;font-size:12px;text-align:center;background:#252a33;color:#c9d1d9;border:1px solid #333a45;border-radius:5px;cursor:pointer;padding:0}',
+      '#ecl-auto-panel .ecl-sw{position:relative;display:inline-block;width:34px;height:18px;cursor:pointer}',
       '#ecl-auto-panel .ecl-sw input{opacity:0;width:0;height:0;position:absolute}',
       '#ecl-auto-panel .ecl-sw span{position:absolute;inset:0;background:#3a4150;border-radius:999px;transition:.15s}',
-      '#ecl-auto-panel .ecl-sw span:before{content:"";position:absolute;width:10px;height:10px;left:2px;top:2px;background:#c9d1d9;border-radius:50%;transition:.15s}',
+      '#ecl-auto-panel .ecl-sw span:before{content:"";position:absolute;width:14px;height:14px;left:2px;top:2px;background:#c9d1d9;border-radius:50%;transition:.15s}',
       '#ecl-auto-panel .ecl-sw input:checked+span{background:#2f7d43}',
-      '#ecl-auto-panel .ecl-sw input:checked+span:before{transform:translateX(12px);background:#fff}',
-      '#ecl-auto-panel .ecl-body{flex:1 1 auto;min-height:0;overflow:auto;padding:5px 8px 7px}',
+      '#ecl-auto-panel .ecl-sw input:checked+span:before{transform:translateX(16px);background:#fff}',
+      '#ecl-auto-panel .ecl-body{flex:1 1 auto;min-height:0;overflow:auto;padding:8px 10px 10px}',
       '#ecl-auto-panel.collapsed .ecl-body{display:none}',
       '#ecl-auto-panel.off .ecl-body{opacity:.55}',
       '#ecl-auto-panel .ecl-sec{margin-bottom:6px}',
