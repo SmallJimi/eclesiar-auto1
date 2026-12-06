@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.0
+// @version      0.4.1
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.0';
+  var VERSION = '0.4.1';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2609,7 +2609,7 @@ function buildPurchaseRows(input) {
           var pr = q.progress || {};
           rows.push({
             id: q.id, path: paths[pi].name, name: q.name, type: q.type,
-            done: q.is_completed === true, claimed: q.reward_claimed === true, unlocked: q.is_unlocked !== false,
+            done: q.is_completed === true || pr.completed === true || (Number(pr.required) > 0 && Number(pr.current) >= Number(pr.required)), claimed: q.reward_claimed === true, unlocked: q.is_unlocked !== false,
             need: q.progress ? (pr.required + '/' + pr.current) : '',
             req: (pr.required == null) ? null : Number(pr.required),
             cur: (pr.current == null) ? 0 : Number(pr.current),
@@ -3245,6 +3245,29 @@ function buildPurchaseRows(input) {
       var curKey = String(it.curId != null ? it.curId : (it.cur || 17)); // 对齐钱包键（17=PLN），别拿名字去查
       var bal = Number(plan.balByCur && plan.balByCur[curKey] != null ? plan.balByCur[curKey] : 0) - (spentByCur[curKey] || 0);
       var afford = Math.floor(bal / px + 1e-9);
+      // 2026-12-06 Human：余额不够不是「跳过」，是「该换汇」——自动补货第二轮 0/4 项成功就是死在这一步
+      if (afford <= 0 && curKey !== '1') {
+        var stuff = bought.filter(function (b) { return b.done; }).length;
+        var needLocal = px * Number(it.need);
+        var goldLeft = Number(plan.goldBal != null ? plan.goldBal : 0) - (spentByCur['1'] || 0);
+        if (goldLeft > 0 && needLocal > 0) {
+          var fxo = null;
+          try { fxo = await fxEnsureLocal(curKey, needLocal); } catch (e) { fxo = null; }
+          if (fxo && fxo.ok) {
+            var gotLocal = Number(fxo.local) || Number(fxo.amount) || 0;
+            if (gotLocal > 0) {
+              log('info', 'FX', '余额不够：用 ' + fmtNum(fxo.goldCost) + ' G 换了 ' + fmtNum(gotLocal) + ' 当地币（币种' + curKey + '），继续买');
+              plan.balByCur = plan.balByCur || {};
+              plan.balByCur[curKey] = (Number(plan.balByCur[curKey]) || 0) + gotLocal;
+              plan.balByCur['1'] = (Number(plan.balByCur['1']) || 0) - (Number(fxo.goldCost) || 0);
+              bal = Number(plan.balByCur[curKey]) - (spentByCur[curKey] || 0);
+            }
+          } else {
+            log('warn', 'FX', '换汇没成（' + ((fxo && fxo.code) || 'unknown') + '）：' + it.label + ' 先跳过');
+          }
+        }
+        afford = Math.floor(bal / px + 1e-9);
+      }
       if (afford <= 0) { bought.push({ label: it.label, skip: '余额不够（单价 ' + fmtNum(px) + '，余 ' + fmtNum(bal) + '）' }); continue; }
       var nn = Math.min(Number(it.need), afford);
       // /market/buy 必须带 offerid（真机 400 BAD_BODY「buy 缺少 offerid」）⇒ 同 item/quality、单价 ≤ 预算的那张单里取最便宜的
