@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.1
+// @version      0.4.2
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.1';
+  var VERSION = '0.4.2';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2731,7 +2731,12 @@ function buildPurchaseRows(input) {
       log('info', '任务', '扫到 ' + rows.length + ' 个任务：可领 ' + claimable.length + ' 个（已完成未领）');
       if (claimWorthy && worthRows.length) {
         var okN = 0;
+        // 2026-12-06：一天之内同一个 quest 只试领一次（服务端会一直回 reward_claimed:false，重复 POST 无意义）
+        var qcKey = 'ecl:v1:qc:' + new Date().toISOString().slice(0, 10);
+        var qcDone = [];
+        try { qcDone = JSON.parse(localStorage.getItem(qcKey) || '[]') || []; } catch (e) { qcDone = []; }
         for (var wi = 0; wi < worthRows.length; wi++) {
+          if (qcDone.indexOf(String(worthRows[wi].id)) >= 0) { log('info', '任务', '今天已经试领过 quest ' + worthRows[wi].id + '，不再重复发请求'); continue; }
           try {
             await ensureActivity();
             var cr = await rawFetch(API + '/quests/claim-reward', {
@@ -2741,7 +2746,12 @@ function buildPurchaseRows(input) {
             });
             var cj = await cr.json();
             var code = Number(cj && cj.code);
-            if (code === 200) { okN++; log('ok', '任务', '领到：' + worthRows[wi].name + '（' + (worthRows[wi].note || '') + '）'); }
+            if (code === 200) {
+              okN++;
+              qcDone.push(String(worthRows[wi].id));
+              try { localStorage.setItem(qcKey, JSON.stringify(qcDone)); } catch (e) { }
+              log('ok', '任务', '领到：' + worthRows[wi].name + '（' + (worthRows[wi].note || '') + '）');
+            }
             else log('warn', '任务', '领奖被拒 quest ' + worthRows[wi].id + '：' + (cj && cj.description));
           } catch (e) { log('warn', '任务', '领奖异常 quest ' + worthRows[wi].id + '：' + ((e && e.message) || e)); }
         }
@@ -2895,6 +2905,59 @@ function buildPurchaseRows(input) {
       return { ok: false, code: 'E_WORK_EXCEPTION', err: (e && e.message) || String(e) };
     }
   }
+  // ───── 跨国旅行（2026-12-06 Human）─────
+  //   站点原文（index--wByYm-w.js @659919）：POST /account/travel，form { region_id, ticket }
+  //   ticket = 用的票档（0 或负数 = 不用票，按站点 usedTicket = ticket>0 判）
+  async function travelRegions(countryId) {
+    var resp = await rawFetch(API + '/country/regions?country_id=' + encodeURIComponent(String(countryId)), {
+      method: 'GET', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' }
+    });
+    var j = await resp.json();
+    var regs = (j && Array.isArray(j.data)) ? j.data : [];
+    return regs;
+  }
+  // 试算：飞到这个国家值不值（不写任何东西）
+  async function travelPlanTo(countryId) {
+    var cid = Number(countryId);
+    var cs = await xmCountries();
+    var c = (cs || []).filter(function (x) { return Number(x.id) === cid; })[0];
+    if (!c) return { ok: false, code: 'E_TRAVEL_NO_COUNTRY', countryId: cid };
+    var regs = await travelRegions(cid);
+    if (!regs.length) return { ok: false, code: 'E_TRAVEL_NO_REGION', countryId: cid };
+    var dest = regs.slice().sort(function (a, b) { return (Number(b.population) || 0) - (Number(a.population) || 0); })[0];
+    var curId = (c.currency && c.currency.id != null) ? Number(c.currency.id) : null;
+    // 机票只能在「当前所在国」的市场买，所以票价/耗能按出发国算；目的国只用来定落脚区域
+    var fromCid = Number((state.snapshot && state.snapshot.countryId) || 18);
+    var fromCur = Number((state.snapshot && state.snapshot.currencyId) || 17);
+    var tp = await tripPlanFor(fromCid, fromCur);
+    var cur = (state.snapshot && state.snapshot.region && state.snapshot.region.country) ? state.snapshot.region.country.id : 18;
+    return {
+      ok: !!tp.ok, code: tp.ok ? 'E_TRAVEL_PLAN_OK' : (tp.code || 'E_TRAVEL_PLAN_FAIL'),
+      country: { id: cid, name: c.name, currencyId: curId, currency: (c.currency && c.currency.name) || '' },
+      region: { id: dest.id, name: dest.name, population: dest.population },
+      fromCountryId: fromCid, fromCurrencyId: fromCur, ticket: tp, note: tp.ok ? ('飞 ' + c.name + '/' + dest.name + '：票 ' + (tp.q ? 'Q' + tp.q : '无') + ' + 耗能 ≈ ' + fmtNum(tp.totalGold) + ' G') : (tp.note || '')
+    };
+  }
+  // 真飞：region_id + ticket（票档 0 = 不用票）。写请求，走活动信号与 406 全停。
+  async function travelTo(regionId, ticketQ) {
+    var rid = Number(regionId);
+    if (!rid) return { ok: false, code: 'E_TRAVEL_BAD_REGION' };
+    var q = Number(ticketQ) || 0;
+    try { await ensureActivity(); } catch (e) { }
+    var resp = await rawFetch(API + '/account/travel', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'region_id=' + encodeURIComponent(String(rid)) + '&ticket=' + encodeURIComponent(String(q))
+    });
+    var j = await resp.json().catch(function () { return null; });
+    var okCode = Number(j && j.code) === 200;
+    var d = (j && j.data) || {};
+    log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q : '无') + '）' : '飞行被拒：' + ((j && j.description) || resp.status)));
+    if (okCode) { try { state.snapshot = null; } catch (e) { } scheduleRender(); }
+    return { ok: okCode, code: okCode ? 'E_TRAVEL_OK' : 'E_TRAVEL_REFUSED', regionId: rid, ticket: q, energy: d.energy == null ? null : Number(d.energy), region: d.region || null, raw: j };
+  }
+
   function xmHtml() {
     var r = state.xm;
     var openM = !!(cfg.ui && cfg.ui.openMarket);
@@ -2935,7 +2998,10 @@ function buildPurchaseRows(input) {
       var arr = (j && Array.isArray(j.data)) ? j.data : [];
       for (var i = 0; i < arr.length; i++) { var rt = Number(arr[i].rate); if (isFinite(rt) && rt > 0 && (r == null || rt < r)) r = rt; }
       if (r != null) { fxCache.at = Date.now(); fxCache.rates[key] = r; }
-      log('info', 'FX', '汇率 currency=' + key + '：1 本币 = ' + (r == null ? '?' : r) + ' G（SELL 盘口 ' + arr.length + ' 条）');
+      // 2026-12-06：比对 53 国时每个币种都会走到这里，全打印会把日志淹掉 —— 只留本国币那行
+      if (String(key) === String((state.snapshot && state.snapshot.currencyId) || 17)) {
+        log('info', 'FX', '汇率 currency=' + key + '：1 本币 = ' + (r == null ? '?' : r) + ' G（SELL 盘口 ' + arr.length + ' 条）');
+      }
     } catch (e) { log('warn', 'FX', '汇率读失败 currency=' + key + '：' + (e && e.message ? e.message : e)); }
     return r;
   }
@@ -6951,6 +7017,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     xm: { compare: xmCompare, fresh: xmCompareFresh, min: xmMinOffer, countries: xmCountries, verify: xmVerifyBeforeBuy, cache: xmCache },
     ticket: { plan: tripPlanFor, qs: parseTicketQs, energyPerGold: energyPerGoldUnit },
     quests: { scan: questScan },
+    travel: { plan: travelPlanTo, to: travelTo, regions: travelRegions },
     work: { status: workStatus, offers: workOffers, shift: workShift, state: workState },  // 2026-12-06：经济线第一格（上班） // 2026-12-06：汇率/换汇可观测可调用
     updateCheck: checkUpdateNow, updateApply: applyUpdate, readPatch: readPatch, patchKey: PATCH_KEY, version: VERSION, updateUrl: UPDATE_URL,
     // 排查包导出（门禁用它取数，不额外暴露任何内部状态）
