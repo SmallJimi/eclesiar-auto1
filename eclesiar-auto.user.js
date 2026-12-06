@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.22
+// @version      0.5.23
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.22';
+  var VERSION = '0.5.23';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2128,6 +2128,8 @@ function buildPurchaseRows(input) {
       '  <div class="ecl-sec ecl-ip"></div>',
       '  <div class="ecl-sec ecl-acct"></div>',
       '  <div class="ecl-sec ecl-bars"></div>',
+      '  <div class="ecl-sec ecl-viewsw"></div>',
+      '  <div class="ecl-sec ecl-goldsec"></div>',
       '  <div class="ecl-sec ecl-bread"></div>',
     '  <div class="ecl-sec ecl-procure"></div>',
       '  <div class="ecl-sec ecl-steps"></div>',
@@ -2250,6 +2252,12 @@ function buildPurchaseRows(input) {
       else if (act === 'promoRedeem') { promoRedeem().catch(function (e) { log('warn', '兑换码', (e && e.message) || ''); }); }
       else if (act === 'goldRun') { goldRunOnce().then(function (r) { state.goldMine = r.mine; scheduleRender(); }).catch(function (e) { log('warn', '赚金币', (e && e.message) || ''); }); }
       else if (act === 'goldSwitch') { setGoldMode(false); log('info', '模式', '已切回练级模式'); render(); }
+      else if (act === 'viewLevel') { setGoldMode(false); setView('level'); }
+      else if (act === 'viewGold') { setGoldMode(true); setView('gold'); try { goldRunOnce().then(function () { try { renderGoldSec(); } catch (e) { } }).catch(function (e) { log('warn', '赚金币', (e && e.message) || ''); }); } catch (e) { } }
+      else if (act === 'viewBack') { setView('main'); }
+      else if (act === 'mineRun') { mineAvailable().then(function (r) { log(r.ok ? 'ok' : 'warn', '挖金矿', r.ok ? ('读到 ' + r.rows.length + ' 个矿区') : (r.note || '读不到')); }).catch(function (e) { log('warn', '挖金矿', (e && e.message) || ''); }); }
+      else if (act === 'courierRun') { courierScan().then(function (r) { log(r.ok ? 'ok' : 'warn', '快递', r.ok ? ('今天 ' + r.today + '/' + r.limit + ' 单 · 值得做 ' + (r.worthCount || 0) + ' 单') : (r.note || '读不到')); }).catch(function (e) { log('warn', '快递', (e && e.message) || ''); }); }
+      else if (act === 'guideRun') { log('info', '导购', '待开发'); }
       else if (act === 'setCountry') { setCountryById(homeCountryId()).then(function (r) { if (!r.ok) log('warn', '国家', '没换：' + r.code); }).catch(function (e) { log('warn', '国家', String((e && e.message) || e)); }); }
       else if (act === 'tutNext') { tutAdvance().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'tutSkip') { tutSkip().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
@@ -2290,6 +2298,16 @@ function buildPurchaseRows(input) {
         cfg.ui.dailyAuto = (t.checked === true);
         saveCfg(); renderSafe();
         log('info', '每日', cfg.ui.dailyAuto ? '每日任务开关已开：每轮结束自动扫进度，脚本自己去做' : '每日任务开关已关：只看进度，不做');
+        return;
+      }
+      if (t.getAttribute && t.getAttribute('data-gsw')) {
+        cfg.ui = cfg.ui || {};
+        var gw2 = t.getAttribute('data-gsw');
+        if (gw2 === 'mine') cfg.ui.autoMine = !!t.checked;
+        if (gw2 === 'courier') cfg.ui.autoCourier = !!t.checked;
+        try { saveCfg(); } catch (e) { }
+        log('info', '模式', (gw2 === 'mine' ? '挖金矿' : '快递任务') + (t.checked ? '自动做：开' : '自动做：关（只算不写）'));
+        try { renderGoldSec(); } catch (e) { }
         return;
       }
       var k = t.getAttribute('data-bread');
@@ -4925,7 +4943,7 @@ function buildPurchaseRows(input) {
     html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
     // 2026-12-06 Human：默认自动补货已经开着，手动「补货」按钮藏起来（逻辑仍保留，debug 里还能调 supply.buy）
     html.push(questHtml());
-    try { html.push(goldHtml()); } catch (e) { }
+    // 2026-12-06 Human：赚金币内容只在「赚金币模式」二级页（ecl-goldsec）显示，练级模式里不再出现
     return html.join('');
   }
 
@@ -5280,6 +5298,66 @@ function buildPurchaseRows(input) {
     } catch (e) {}
   }
   // 2026-12-06 Human：「点了看不出当前状态」——按钮文字与配色跟着 AUTO.running 走
+  // 2026-12-06 Human：三层视图。main=壳（IP/账号/经验/金币/能量/食物 + 两个模式入口）
+  //   level=练级模式（原来「未分配点」以下的所有内容）；gold=赚金币模式（挖金矿/快递任务/导购，各自右侧开关）
+  function getView() {
+    var v = (cfg.ui && cfg.ui.view) || 'main';
+    return (v === 'level' || v === 'gold') ? v : 'main';
+  }
+  function setView(v) {
+    cfg.ui = cfg.ui || {};
+    cfg.ui.view = (v === 'level' || v === 'gold') ? v : 'main';
+    try { saveCfg(); } catch (e) { }
+    render();
+  }
+  function applyView() {
+    try { if (el.root) el.root.setAttribute('data-view', getView()); } catch (e) { }
+    try { renderViewSw(); } catch (e) { }
+    try { renderGoldSec(); } catch (e) { }
+  }
+  function renderViewSw() {
+    var box = el.root.querySelector('.ecl-viewsw');
+    if (!box) return;
+    var v = getView();
+    if (v === 'main') {
+      box.innerHTML = '<div class="ecl-viewrow">'
+        + '<button data-act="viewLevel" class="ecl-btn ecl-modebtn' + (goldModeOn() ? '' : ' primary') + '">练级模式</button>'
+        + '<button data-act="viewGold" class="ecl-btn ecl-modebtn' + (goldModeOn() ? ' primary' : '') + '">赚金币模式</button>'
+        + '</div>';
+    } else {
+      box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn">← 返回</button><span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span></div>';
+    }
+  }
+  function renderGoldSec() {
+    var box = el.root.querySelector('.ecl-goldsec');
+    if (!box) return;
+    if (getView() !== 'gold') { box.innerHTML = ''; return; }
+    var am = !(cfg.ui && cfg.ui.autoMine === false);
+    var ac = !(cfg.ui && cfg.ui.autoCourier === false);
+    function row(btn, act, on, sw) {
+      return '<div class="ecl-row"><button data-act="' + act + '" class="ecl-btn ecl-goldbtn">' + btn + '</button>'
+        + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px"><span class="ecl-sub">' + (on ? '自动' : '只算') + '</span>'
+        + '<label class="ecl-sw" title="开＝自动做；关＝只算不写"><input type="checkbox" data-gsw="' + sw + '"' + (on ? ' checked' : '') + '><span></span></label></span></div>';
+    }
+    var pm = state.goldMine || null;
+    var cc = state.courier || null;
+    var cur = locInfo();
+    var shiftTxt = mineShiftChoice() === 1 ? '只做 1 小时' : (mineShiftChoice() === 2 ? '只做 2 小时' : '自动择优');
+    var rows = [];
+    rows.push(row('挖金矿', 'mineRun', am, 'mine'));
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt + ' · 目标国 ' + String((pm && pm.countryId) || cur.countryId || '—') + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
+    rows.push(row('快递任务', 'courierRun', ac, 'courier'));
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(cc ? (cc.err ? ('读不到：' + cc.err) : (cc.today + '/' + cc.limit + ' 单 · 清单 ' + cc.rows.length + ' 条 · 值得做 ' + (cc.worthCount || 0) + ' 单')) : '还没扫（进模式后自动扫）') + '</span></div>');
+    if (cc && cc.rows && cc.rows.length) {
+      for (var gi = 0; gi < cc.rows.length && gi < 3; gi++) {
+        var gr = cc.rows[gi];
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (gr.id != null ? gr.id : gi) + ' ' + (gr.originName || '?') + ' → ' + (gr.destName || '?') + ' · 报酬 ' + fmtNum(gr.pay) + ' G · 货钱 ' + fmtNum(gr.cargoGold) + ' G · 我方净值 ' + (gr.net >= 0 ? '+' : '') + fmtNum(gr.net) + ' G' + (gr.worth ? '（值得）' : '（不划算）')) + '</span></div>');
+      }
+    }
+    rows.push('<div class="ecl-row"><span class="k">机票</span><span class="v ecl-sub">' + esc((cfg.p1 && cfg.p1.bread && cfg.p1.bread.ticketBulk === true) ? '一次买齐（按值得做的单数算票）' : '用到再买') + '</span></div>');
+    rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-sub" style="margin-left:8px">待开发</span></div>');
+    box.innerHTML = rows.join('');
+  }
   function syncRunBtn() {
     try {
       if (!el.root) return;
@@ -5329,6 +5407,8 @@ function buildPurchaseRows(input) {
   }
   function render() {
     renderRaw(); hideDiagRows(); ensureDiagObserver(); syncRunBtn(); applyLogFold();
+    try { applyView(); } catch (e) { }
+    try { applyView(); } catch (e) { }
     try {
       if (el.root) {
         if (cfg.ui && cfg.ui.logView) el.root.classList.add('ecl-logmode');
@@ -6772,6 +6852,15 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-gold{color:#e3b341;font-weight:600;margin-left:6px;white-space:nowrap}',
       '#ecl-auto-panel .ecl-hintline{display:block;margin-top:1px;font-size:10.5px;line-height:1.35;color:#6f7a89}',
       '#ecl-auto-panel .ecl-sub{color:#6f7a89;font-size:12px}',
+      /* 2026-12-06 Human：主界面只留 出口IP/账号/经验/金币/能量/食物 + 两个模式入口；其余进二级页 */
+      '#ecl-auto-panel[data-view="main"] .ecl-bread,#ecl-auto-panel[data-view="main"] .ecl-procure,#ecl-auto-panel[data-view="main"] .ecl-steps,#ecl-auto-panel[data-view="main"] .ecl-p1,#ecl-auto-panel[data-view="main"] .ecl-p2,#ecl-auto-panel[data-view="main"] .ecl-p2x,#ecl-auto-panel[data-view="main"] .ecl-p3,#ecl-auto-panel[data-view="main"] .ecl-mods,#ecl-auto-panel[data-view="main"] .ecl-goldsec,#ecl-auto-panel[data-view="main"] .ecl-acts,#ecl-auto-panel[data-view="main"] .ecl-foot{display:none}',
+      '#ecl-auto-panel[data-view="level"] .ecl-goldsec{display:none}',
+      '#ecl-auto-panel[data-view="gold"] .ecl-ip,#ecl-auto-panel[data-view="gold"] .ecl-acct,#ecl-auto-panel[data-view="gold"] .ecl-bars,#ecl-auto-panel[data-view="gold"] .ecl-bread,#ecl-auto-panel[data-view="gold"] .ecl-procure,#ecl-auto-panel[data-view="gold"] .ecl-steps,#ecl-auto-panel[data-view="gold"] .ecl-p1,#ecl-auto-panel[data-view="gold"] .ecl-p2,#ecl-auto-panel[data-view="gold"] .ecl-p2x,#ecl-auto-panel[data-view="gold"] .ecl-p3,#ecl-auto-panel[data-view="gold"] .ecl-mods,#ecl-auto-panel[data-view="gold"] .ecl-acts,#ecl-auto-panel[data-view="gold"] .ecl-foot{display:none}',
+      '#ecl-auto-panel .ecl-modebtn{padding:7px 12px;font-size:13px;border-radius:8px;color:#8ab4f8;border-color:#2f4d70;background:#16202c}',
+      '#ecl-auto-panel .ecl-modebtn:hover{background:#1d2b3b}',
+      '#ecl-auto-panel .ecl-modebtn.primary{border-color:#3c6ea5;background:#1b3350}',
+      '#ecl-auto-panel .ecl-goldbtn{color:#8ab4f8;border-color:#2f4d70}',
+      '#ecl-auto-panel .ecl-viewrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
       '#ecl-auto-panel .ecl-vernum{color:#e3b341;font-weight:700;font-size:13px;letter-spacing:.2px}',
       '#ecl-auto-panel .ecl-vernum:hover{color:#ffd479}',
   '#ecl-auto-panel .ecl-row{font-size:13px}',
