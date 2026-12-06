@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.13
+// @version      0.5.14
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.13';
+  var VERSION = '0.5.14';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -4134,13 +4134,13 @@ function buildPurchaseRows(input) {
     // 没机票就只能本地买（用户口径：如果没机票则只能本地购买）
     var noTicket = !!(ep && ep.ok && !ep.ticketQ);
     if (noTicket) log('info', 'SUPPLY', '仓库里没有机票：这一轮只能在本国市场买 Q1');
-    // 2026-12-06 修：localGold 必须与 q1 同口径（本地单价 × q1），
-    // 否则「本地全买（310 个的价）」和「飞过去买（1610 个的价）」拿来相减会算出假负数
-    var localUnitG = (cmp && cmp.local && cmp.local.unitGold != null) ? Number(cmp.local.unitGold) : null;
-    var localGold = (localUnitG != null && isFinite(localUnitG)) ? (localUnitG * Number(q1)) : Number(plan.goldNeed);
     // ② 全网实时比价（fresh=true 清汇率与报价缓存，玩家市场随时变）
     var cmp = null;
     try { cmp = await xmCompare(2, 1, q1, true); } catch (e) { cmp = null; }
+    // 2026-12-06 修：localGold 必须与 q1 同口径（本地单价 × q1），且必须算在 cmp 之后
+    // （原先写在 cmp 声明之前，cmp 还是 undefined ⇒ 永远回落 plan.goldNeed，算出「省 -24.8 G」的假负）
+    var localUnitG = (cmp && cmp.local && cmp.local.unitGold != null) ? Number(cmp.local.unitGold) : null;
+    var localGold = (localUnitG != null && isFinite(localUnitG)) ? (localUnitG * Number(q1)) : Number(plan.goldNeed);
     if (cmp && cmp.ok && (cmp.bestDeep || cmp.best)) {
       var best = cmp.bestDeep || cmp.best;                 // 优先「库存够这一批」的国家
       var tp = null;
@@ -4149,6 +4149,20 @@ function buildPurchaseRows(input) {
       var flyGold = (tp && tp.ok) ? Number(tp.ticket && tp.ticket.totalGold) : null;
       var total = (goods != null && flyGold != null) ? (goods + flyGold) : null;
       var saveG = (total != null && isFinite(localGold)) ? (localGold - total) : null;
+    // 2026-12-06：钱包只够买一部分时，按钱缩量再比（否则 1470 个的价永远“买不起”，决策就失真）
+    var goldHave = Number(plan.goldBal);
+    var unitRef = (best && best.unitGold != null) ? Number(best.unitGold) : (localUnitG != null ? localUnitG : null);
+    if (isFinite(goldHave) && goldHave > 0 && unitRef != null && unitRef > 0) {
+      var maxByMoney = Math.floor((goldHave * 0.9) / unitRef);
+      if (maxByMoney > 0 && maxByMoney < Number(q1)) {
+        log('info', 'RESTOCK', '钱包只够买 ' + maxByMoney + ' 个（需求 ' + q1 + ' 个）：先按钱缩量，剩下的等下一轮');
+        q1 = maxByMoney;
+        goods = (best && best.unitGold != null) ? best.unitGold * q1 : null;
+        localGold = (localUnitG != null && isFinite(localUnitG)) ? localUnitG * q1 : localGold;
+        total = (goods != null) ? (goods + flyGold) : null;
+        saveG = (total != null && isFinite(localGold)) ? (localGold - total) : null;
+      }
+    }
       log('info', 'RESTOCK', '盘口：本地全买 ' + fmtNum(localGold) + ' G'
         + ' · 飞 ' + (best.name || '?') + ' 买 ' + q1 + ' 个 ' + fmtNum(goods) + ' G'
         + (flyGold != null ? ' + 机票耗能 ' + fmtNum(flyGold) + ' G = ' + fmtNum(total) + ' G' : '')
@@ -8264,7 +8278,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
-      restock: { fly: restockCrossCountryProbe },
+      restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
     trainWrite: trainWrite,
     uiTrainClick: uiTrainClick,
