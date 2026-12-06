@@ -1,13 +1,12 @@
-/* #152 去掉等级上限：一直练下去，等级不再是停止原因 */
 // ==UserScript==
 // @name         Eclesiar全自动助手
-// @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.52
+// @namespace    https://kk.local/userscript/eclesiar-auto
+// @version      0.5.53
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
-// @description  只读巡检 + 训练节奏：总开关 / 分模块开关 / 按账号隔离的 GM 存储 / 统一日志 / 指数退避 / 双通道取数 / 出口 IP 自检与多号同 IP 拦截 / 单实例锁。只读巡检（等级、经验、金币、食物体力、进度、市场在售、最近流水）自动开启；P1 训练节奏与写路径默认 dry-run，需显式打开 liveWrites 且受写预算、节流与 406 全停约束；市场写侧仍未接。
-// @author       dsh
+// @description  Eclesiar 全自动助手：练级模式（自动训练 / 全网比价补货 / 自动飞 / 换汇 / 战役 / 每日任务 / 兑换码 / 冒险补给）+ 赚金币模式（快递任务成单 / 机票比价 / 导购预留）。面板三层（主界面 · 练级模式 · 赚金币模式），设置与日志各一页，可拖动、可折叠、带市场历史库与在线更新。默认只读巡检，写操作需在设置里显式打开。
+// @author       KK
 // @match        https://app.eclesiar.com/*
 // @run-at       document-start
 // @grant        GM_getValue
@@ -18,8 +17,9 @@
 // @grant        unsafeWindow
 // @connect      api.eclesiar.com
 // @connect      *
-// #161 界面精简：面板只剩「开始/停止 + 状态 + 导出日志」，巡检改为自动（加载后 / 每轮开始 / 20 分钟）
 // ==/UserScript==
+// #161 界面精简：面板只剩「开始/停止 + 状态 + 导出日志」，巡检改为自动（加载后 / 每轮开始 / 20 分钟）
+/* #152 去掉等级上限：一直练下去，等级不再是停止原因 */
 
 /*
   ────────────────────────────────────────────────────────────────
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.52';
+  var VERSION = '0.5.53';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
