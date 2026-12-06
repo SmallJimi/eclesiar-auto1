@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.6
+// @version      0.5.7
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.6';
+  var VERSION = '0.5.7';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2221,6 +2221,9 @@ function buildPurchaseRows(input) {
         render();
       }
       else if (act === 'promoRedeem') { promoRedeem().catch(function (e) { log('warn', '兑换码', (e && e.message) || ''); }); }
+      else if (act === 'setCountry') { setCountryById(homeCountryId()).then(function (r) { if (!r.ok) log('warn', '国家', '没换：' + r.code); }).catch(function (e) { log('warn', '国家', String((e && e.message) || e)); }); }
+      else if (act === 'tutNext') { tutAdvance().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
+      else if (act === 'tutSkip') { tutSkip().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'supplyBuy') {
         autoSupplyBuy('面板').then(function (r) {
           log(r && r.ok ? 'ok' : 'warn', 'SUPPLY', '买一轮结束：' + (r && (r.code || ((r.bought || []).length + ' 项已处理'))));
@@ -2291,6 +2294,17 @@ function buildPurchaseRows(input) {
         log('info', '兑换码', '已记下 ' + promoParse(String(t.value || '')).length + ' 个码，点「领兑换码」去领');
         renderSafe(); return;
       }
+      if (k === 'homeCountry') {
+          var cid = Number(t.value);
+          if (!(cid > 0)) { log('warn', '国家', '选的国家 id 不对：' + t.value); return; }
+          if (!cfg.p1) cfg.p1 = {};
+          cfg.p1.homeCountry = cid;
+          saveCfg();
+          var list3 = (xmCache && xmCache.countries) || [];
+          var nm = (list3.filter(function (x) { return x.id === cid; })[0] || {}).name || cid;
+          log('info', '国家', '所选国家 → ' + nm + '（新号点「入住」才生效）');
+          return;
+        }
       if (k === 'autoRestock') {
         cfg.p1.bread.autoRestock = (t.checked === true);
         saveCfg();
@@ -2391,6 +2405,167 @@ function buildPurchaseRows(input) {
   //   · 新增「训练捐 Q1 面包」开关（捐了经验 2 → 4），默认开
   //   · 黄金额度行右侧用黄字显示钱包现有黄金（现读 state.snapshot.wallet[1]，不写死）
   //   · 隐藏行：breadDonateMinBread（捐献门槛，默认 5 仍在 DEFAULTS 生效，UI 不占位）
+  // ───── 国家选择 / 新手教程（2026-12-06 Human：脚本要有国家选择，让用户自己选；教程也测）─────
+  // 选国家的真接口（站点原文）：gn("/setup/country",{method:"POST",...,body:new URLSearchParams({country_id:String(t)})})
+  //   新号 region=null 时才该调；已经有国家的人要换国，走游戏「公民身份」页，脚本不擅自换。
+  var TUT_TOTAL = 8;
+  function homeCountryId() {
+    var v = Number(cfg.p1 && cfg.p1.homeCountry);
+    if (v > 0) return v;
+    var loc0 = (typeof locInfo === 'function') ? locInfo() : null;
+    return (loc0 && Number(loc0.countryId) > 0) ? Number(loc0.countryId) : 18;   // 默认 18 = Poland / PLN
+  }
+  function hasCountry() {
+    var loc1 = (typeof locInfo === 'function') ? locInfo() : null;
+    return !!(loc1 && Number(loc1.countryId) > 0);
+  }
+  function countryOptHtml() {
+    var list = (xmCache && xmCache.countries) || [];
+    var want = homeCountryId();
+    if (!list.length) {
+      return '<option value="18"' + (want === 18 ? ' selected' : '') + '>Poland · PLN（先读一次国家表）</option>';
+    }
+    return list.map(function (c) {
+      return '<option value="' + c.id + '"' + (c.id === want ? ' selected' : '') + '>' + esc(c.name) + ' · ' + esc(c.curName) + '</option>';
+    }).join('');
+  }
+  async function setCountryById(countryId) {
+    var want = Number(countryId);
+    if (!(want > 0)) return { ok: false, code: 'E_COUNTRY_BAD_ID' };
+    var loc2 = (typeof locInfo === 'function') ? locInfo() : null;
+    var curId = (loc2 && Number(loc2.countryId) > 0) ? Number(loc2.countryId) : 0;
+    if (curId === want) return { ok: true, code: 'E_COUNTRY_SAME' };
+    if (curId > 0 && cfg.ui && cfg.ui.countryConfirm !== true) {
+      // 已经有国家的人：不擅自换（换国要游戏里「公民身份」页走，战斗/纳税记录会留在原国）
+      log('warn', '国家', '当前已在 ' + (loc2.countryName || curId) + '：换国请到游戏「公民身份」页；脚本只在没国家的新号上入住');
+      return { ok: false, code: 'E_COUNTRY_ALREADY' };
+    }
+    try {
+      var r = await apiWrite('/setup/country', { method: 'POST', form: { country_id: String(want) } });
+      var c = Number(r && r.code);
+      if (c === 200) {
+        log('ok', '国家', '已入住所选国家（id ' + want + '），重读账号状态');
+        try { await refreshLoc(); state.snapshot = null; } catch (e) { }
+        scheduleRender();
+        return { ok: true, code: 'E_COUNTRY_OK', countryId: want };
+      }
+      log('warn', '国家', '入住失败：' + (r && r.description) + '（code ' + c + '）');
+      return { ok: false, code: 'E_COUNTRY_FAIL', res: r };
+    } catch (e) {
+      log('warn', '国家', '入住请求失败：' + ((e && e.message) || e));
+      return { ok: false, code: 'E_COUNTRY_ERR', err: String((e && e.message) || e) };
+    }
+  }
+  function tutInfo() {
+    try {
+      var card = document.querySelector('.onboarding-tour-card');
+      if (!card) return { on: false };
+      var prog = document.querySelector('.onboarding-tour-progress');
+      var stepTxt = prog ? String(prog.innerText || '').trim() : '';
+      var nums = String(card.innerText || '').match(/第\s*(\d+)\s*步\s*[,，]\s*共\s*(\d+)\s*步/);
+      var step = nums ? Number(nums[1]) : null, total = nums ? Number(nums[2]) : TUT_TOTAL;
+      var txt = String(card.innerText || '').replace(/\s+/g, ' ').trim();
+      var pulse = document.querySelector('.onboarding-tour-pulse');
+      return {
+        on: true, step: step, total: total, stepTxt: stepTxt,
+        title: (txt.split('第 ')[0] || '').slice(0, 40),
+        text: txt.slice(0, 220),
+        pulse: !!pulse,
+        canSkip: !!(card.querySelector('button') && ([].slice.call(card.querySelectorAll('button')).some(function (b) { return /跳过|skip/i.test(String(b.innerText || '')); })))
+      };
+    } catch (e) { return { on: false, err: String((e && e.message) || e) }; }
+  }
+  function tutPulseTarget() {
+    var pulse = document.querySelector('.onboarding-tour-pulse');
+    if (!pulse) return null;
+    var r = pulse.getBoundingClientRect();
+    var x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+    var els = document.elementsFromPoint(x, y) || [];
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (!e || !e.tagName) continue;
+      var hit = /^(BUTTON|A)$/.test(e.tagName) ? e : (e.closest && e.closest('button,a,[role=button]'));
+      // 面板自己不参与（避免误点自己的按钮）
+      if (hit && el.root && el.root.contains(hit)) continue;
+      if (hit && !/跳过|skip/i.test(String(hit.innerText || ''))) return hit;
+    }
+    // ② 网格采样：pulse 矩形内取 5x4 个点，看谁的祖先里有按钮
+    var found = null;
+    var pick = function (b) {
+      if (!b || (el.root && el.root.contains(b))) return false;
+      if (/跳过|skip/i.test(String(b.innerText || ''))) return false;
+      found = b; return true;
+    };
+    for (var gy = 1; gy <= 4 && !found; gy++) {
+      for (var gx = 1; gx <= 5 && !found; gx++) {
+        var px = Math.round(r.left + r.width * gx / 6), py = Math.round(r.top + r.height * gy / 5);
+        var ess = document.elementsFromPoint(px, py) || [];
+        for (var k = 0; k < ess.length; k++) {
+          var e2 = ess[k];
+          if (!e2 || !e2.tagName) continue;
+          if (e2.id === 'ecl-auto-panel') break;        // 命中面板就换下一个采样点
+          var h2 = /^(BUTTON|A)$/.test(e2.tagName) ? e2 : (e2.closest && e2.closest('button,a,[role=button]'));
+          if (h2 && pick(h2)) break;
+        }
+      }
+    }
+    if (found) return found;
+    var bs = [].slice.call(pulse.querySelectorAll('button,a,[role=button]')).filter(function (b) {
+      if (!b || (el.root && el.root.contains(b))) return false;
+      if (/跳过|skip/i.test(String(b.innerText || ''))) return false;
+      var br = b.getBoundingClientRect();
+      return br.width > 0 && br.height > 0;
+    });
+    if (!bs.length) return null;
+    var prefer = bs.filter(function (b) {
+      return /加入|join|前往|参战|训练|开始|继续/i.test(String(b.innerText || ''));
+    });
+    return prefer[0] || bs[0];
+  }
+  async function tutAdvance() {
+    var ti = tutInfo();
+    if (!ti.on) return { ok: false, code: 'E_TUT_NONE' };
+    var t = tutPulseTarget();
+    var what = t ? String(t.innerText || t.tagName).trim().slice(0, 24) : '';
+    if (t && typeof t.click === 'function') { t.click(); }
+    else {
+      // 兜底：点卡片里除「跳过」之外的第一个按钮
+      var card = document.querySelector('.onboarding-tour-card');
+      var bs = card ? [].slice.call(card.querySelectorAll('button')) : [];
+      var act = bs.filter(function (b) { return !/跳过|skip/i.test(String(b.innerText || '')); })[0];
+      if (act) {
+        what = String(act.innerText || '').trim().slice(0, 24);
+        act.click();
+      } else {
+        // 2026-12-06 真机：卡片脚注「关闭此窗口以继续」不是按钮，实测按 Esc 才关（关完卡片会指下一步）
+        var card2 = document.querySelector('.onboarding-tour-card');
+        var hint = card2 ? String(card2.innerText || '') : '';
+        var esc = /关闭此窗口|close this window/i.test(hint);
+        if (card2 && esc) {
+          ['keydown', 'keyup'].forEach(function (kt) {
+            document.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+            card2.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+          });
+          log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：按 Esc 关掉卡片（它会指下一步）');
+          return { ok: true, code: 'E_TUT_ESC', step: ti.step };
+        }
+        return { ok: false, code: 'E_TUT_NO_TARGET', step: ti.step };
+      }
+    }
+    log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：点了「' + what + '」');
+    return { ok: true, code: 'E_TUT_CLICK', step: ti.step, clicked: what };
+  }
+  async function tutSkip() {
+    var card = document.querySelector('.onboarding-tour-card');
+    if (!card) return { ok: false, code: 'E_TUT_NONE' };
+    var bs = [].slice.call(card.querySelectorAll('button'));
+    var sk = bs.filter(function (b) { return /跳过|skip/i.test(String(b.innerText || '')); })[0];
+    if (!sk) return { ok: false, code: 'E_TUT_NO_SKIP' };
+    sk.click();
+    log('warn', '教程', '点了「跳过教程」（新手奖励就见不到了，你自己决定）');
+    return { ok: true, code: 'E_TUT_SKIP_CLICK' };
+  }
+
   var BREAD_PANEL_ROWS = [
     { k: 'breadQDir', t: 'qdir', label: '吃面包顺序', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 先 Q5 再 Q4 最后 Q3；3→3 默认只吃 Q3）' },
     { k: 'eatWhenNoEnergy', t: 'bool', label: '体力不足就吃', s: 1, hint: '默认训练到 ' + (Number(DEFAULTS && DEFAULTS.p1 && DEFAULTS.p1.eatBelowEnergy) || 10) + ' 体力以下才吃（一次训练 -10，10 以下就练不动了）' },
@@ -2409,7 +2584,11 @@ function buildPurchaseRows(input) {
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 },
     // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
-    { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' }
+    { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' },
+    // 2026-12-06 Human：国家交给用户自己选（新号还没国家时，点「入住」直接调 /setup/country）
+    { k: 'homeCountry', t: 'dynenum', label: '国家', s: 1, hint: '新号（还没国家）选这里点「入住」；已经有国家的人换国要去游戏「公民身份」页，脚本不擅自换。默认 Poland / PLN' },
+    // 2026-12-06 Human：新手教程也测 —— 主区显示「第 N/8 步」+「推进 / 跳过」
+    { k: 'tut', t: 'tut', label: '新手教程', s: 0, hint: '' }
   ];
   var BREAD_QDIR_OPTS = ['3-5', '5-3', '4-5', '5-4', '2-5', '5-2', '4-3', '3-4', '1-5', '5-1'];
   function parseTicketQs() {
@@ -4164,6 +4343,23 @@ function buildPurchaseRows(input) {
         ctrl = '<input type="checkbox" data-bread="' + r.k + '"' + ((cfg.p1 && cfg.p1.donationItemId) ? ' checked' : '') + '>';
       } else if (r.t === 'bool') {
         ctrl = '<input type="checkbox" data-bread="' + r.k + '"' + (v === true ? ' checked' : '') + '>';
+      } else if (r.t === 'dynenum') {
+        ctrl = '<select data-bread="' + r.k + '">' + countryOptHtml() + '</select>';
+        if (!hasCountry()) {
+          ctrl += '<button data-act="setCountry" class="ecl-btn sm" style="margin-left:6px">入住</button>';
+        } else {
+          var lc = locInfo();
+          ctrl += '<span class="ecl-sub" style="margin-left:6px">当前 ' + esc((lc && lc.countryName) || '-') + ' / ' + esc((lc && lc.currencyName) || '') + '</span>';
+        }
+      } else if (r.t === 'tut') {
+        var ti = tutInfo();
+        if (ti.on) {
+          ctrl = '<span class="ecl-sub">第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步</span>'
+            + '<button data-act="tutNext" class="ecl-btn sm" style="margin-left:6px">推进</button>'
+            + (ti.canSkip ? '<button data-act="tutSkip" class="ecl-btn sm" style="margin-left:4px">跳过</button>' : '');
+        } else {
+          ctrl = '<span class="ecl-sub">没在教程里（已完成或已跳过）</span>';
+        }
       } else if (r.t === 'enum') {
         ctrl = '<select data-bread="' + r.k + '">' + r.opts.map(function (o) {
           return '<option value="' + o + '"' + (String(v) === o ? ' selected' : '') + '>' + esc((r.labs && r.labs[o]) || o) + '</option>';
@@ -7784,6 +7980,8 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
+    country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml },
+    tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
       restock: { fly: restockCrossCountryProbe },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
     trainWrite: trainWrite,
