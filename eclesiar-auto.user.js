@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.12
+// @version      0.5.13
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.12';
+  var VERSION = '0.5.13';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3747,7 +3747,40 @@ function buildPurchaseRows(input) {
       body: 'offerid=' + encodeURIComponent(String(best.id)) + '&amount=' + encodeURIComponent(String(take)) + '&scope=self'
     });
     var rj = await r.json();
-    if (r.status !== 200 || rj.code !== 200) { log('err', 'FX', '换汇失败 offer=' + best.id + ' amount=' + take + '：' + (rj && rj.description)); return { ok: false, code: 'E_FX_BUY_FAILED', offer: best, resp: rj }; }
+    if (r.status !== 200 || rj.code !== 200) {
+      log('err', 'FX', '换汇失败 offer=' + best.id + ' amount=' + take + '：' + (rj && rj.description));
+      // 2026-12-06：按当前金币余额算一次能换多少，够买一点就重试（避免「钱一次不够」让整轮补货放弃）
+      var wretry = null;
+      try { var wl = await apiGetUser(); wretry = wl && wl.wallet; } catch (e) { wretry = null; }
+      var goldBal = 0;
+      if (wretry) {
+        if (Array.isArray(wretry)) {
+          for (var wi = 0; wi < wretry.length; wi++) { if (String(wretry[wi] && wretry[wi].id) === '1') goldBal = Number(wretry[wi].value) || 0; }
+        } else if (typeof wretry === 'object') {
+          goldBal = Number(wretry['1'] != null ? wretry['1'] : (wretry[1] != null ? wretry[1] : 0)) || 0;
+        }
+      }
+      var take2 = Math.floor(Math.min(take, (goldBal * 0.9) / best.rate) * 1000) / 1000;
+      if (take2 > 0 && take2 < take) {
+        log('info', 'FX', '按其金币余额重试：' + fmtNum(goldBal) + ' G 最多能换 ' + fmtNum(take2) + ' 本币');
+        try { await ensureActivity(); } catch (e) {}
+        var r2 = await rawFetch(API + '/market/coin/buy', {
+          method: 'POST', credentials: 'omit', cache: 'no-store',
+          headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'offerid=' + encodeURIComponent(String(best.id)) + '&amount=' + encodeURIComponent(String(take2)) + '&scope=self'
+        });
+        var rj2 = await r2.json();
+        if (r2.status === 200 && rj2 && rj2.code === 200) {
+          take = take2; rj = rj2;
+          log('ok', 'FX', '换汇成功（余额版）：换到 ' + fmtNum(Number(rj2.data && rj2.data.currencyReceived)) + ' 本币');
+        } else {
+          log('err', 'FX', '余额版也失败：' + (rj2 && rj2.description));
+          return { ok: false, code: 'E_FX_BUY_FAILED', offer: best, resp: rj2 };
+        }
+      } else {
+        return { ok: false, code: 'E_FX_BUY_FAILED', offer: best, resp: rj };
+      }
+    }
     log('ok', 'FX', '换汇成功：花 ' + Math.round(goldCost * 10000) / 10000 + ' G 换到 ' + take + ' 本币（rate ' + best.rate + '）');
     return { ok: true, code: 'E_FX_OK', goldCost: goldCost, local: take, resp: rj.data };
   }
@@ -4002,6 +4035,82 @@ function buildPurchaseRows(input) {
       ticket: tp && tp.ticket ? { q: tp.ticket.q, total: tp.ticket.totalGold } : null, region: tp && tp.region || null
     };
   }
+  // 2026-12-06 用户口径：捐 Q1 断货时，先把「吃 Q5/Q4 面包 + 医疗包」能回的体力算出来，
+  // 再算需要多少 Q1，然后全网比价挑最便宜的 Q1，值得飞就飞过去买；没机票只能本地买。
+  // 真机 inventory 描述原文：item 48 = "Fully recovers your energy"（医疗包 = 回满一次上限）
+  //                       item 49 = "Resets daily limit of food that the player can eat"（+10 次吃面包额度）
+  var EnergyPlanConst = { Q1: 2, MEDIC: 48, FOOD_RESET: 49, PER_Q: 10, DONATE_PER_TRAIN: 5 };
+  function invFoodByQuality(inv) {
+    var m = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    var arr = (inv && inv.food) || [];
+    for (var i = 0; i < arr.length; i++) {
+      var f = arr[i] || {};
+      var q = Number(f.quality);
+      var n = Number(f.amount != null ? f.amount : f.quantity) || 0;
+      if (q >= 1 && q <= 5 && n > 0) m[q] += n;
+    }
+    return m;
+  }
+  function invCountAny(inv, itemId) {
+    var lists = [(inv && inv.food), (inv && inv.weapons), (inv && inv.consumables), (inv && inv.tickets), (inv && inv.items), (inv && inv.etc)];
+    var n = 0;
+    for (var i = 0; i < lists.length; i++) {
+      var a = lists[i] || [];
+      for (var j = 0; j < a.length; j++) {
+        var it = a[j] || {};
+        if (String(it.item_id != null ? it.item_id : it.id) === String(itemId)) {
+          n += Number(it.amount != null ? it.amount : it.quantity) || 0;
+        }
+      }
+    }
+    return n;
+  }
+  function invTicketBestQ(inv) {
+    var arr = (inv && inv.tickets) || [];
+    var best = 0, bestN = 0;
+    for (var i = 0; i < arr.length; i++) {
+      var t = arr[i] || {};
+      var q = Number(t.quality) || 0;
+      var n = Number(t.amount != null ? t.amount : t.quantity) || 0;
+      if (n > 0 && q > best) { best = q; bestN = n; }
+    }
+    return { q: best, n: bestN };
+  }
+  async function energyPotential() {
+    var gu = await apiGetUser();
+    var bars = autoBars(gu);
+    var inv = await apiInventory();
+    var E = Number(bars && bars.energy) || 0;
+    var maxE = Number(bars && (bars.max_energy != null ? bars.max_energy : bars.maxEnergy)) || 0;
+    var slotsRaw = bars && (bars.food_limit != null ? bars.food_limit : bars.foodLimit);
+    var slots = isFinite(Number(slotsRaw)) ? Number(slotsRaw) : 0;
+    var foods = invFoodByQuality(inv);
+    var resets = invCountAny(inv, EnergyPlanConst.FOOD_RESET);
+    var medic = invCountAny(inv, EnergyPlanConst.MEDIC);
+    // 吃面包：质量高的先吃（同样一口，Q5 = 50 体力最划算），受当日食物次数限制
+    var cap = slots + resets * 10;
+    var eatEnergy = 0, eatUsed = 0, perQ = {};
+    for (var q = 5; q >= 1; q--) {
+      var take = Math.min(foods[q], cap - eatUsed);
+      if (take > 0) { eatUsed += take; perQ[q] = take; eatEnergy += take * q * EnergyPlanConst.PER_Q; }
+      if (eatUsed >= cap) break;
+    }
+    // 医疗包 = 每次回满上限（真机描述原文），吃到只剩一点时用最划算，这里按满额算上界
+    var medicEnergy = maxE > 0 ? medic * maxE : 0;
+    var totalEnergy = E + eatEnergy + medicEnergy;
+    var trains = Math.floor(totalEnergy / 10);
+    var q1Need = trains * EnergyPlanConst.DONATE_PER_TRAIN;
+    var q1Have = foods[1] || 0;
+    var q1Short = Math.max(0, q1Need - q1Have);
+    var tk = invTicketBestQ(inv);
+    return {
+      ok: true, energy: E, maxEnergy: maxE, foodSlots: slots, resets: resets,
+      foods: foods, eatUsed: eatUsed, perQ: perQ, eatEnergy: eatEnergy,
+      medic: medic, medicEnergy: medicEnergy, totalEnergy: totalEnergy, trains: trains,
+      q1Need: q1Need, q1Have: q1Have, q1Short: q1Short, ticketQ: tk.q, ticketN: tk.n
+    };
+  }
+
   async function autoRestockGuard(why) {
     var plan = null;
     try { plan = await supplyBudgetCompute(); } catch (e) { return { ok: false, code: 'E_RESTOCK_PLAN_ERR', msg: (e && e.message) || '' }; }
@@ -4011,8 +4120,24 @@ function buildPurchaseRows(input) {
     // ① 这一轮要补的面包（捐 Q1 优先，没有就按第一条的量估）—— 用它来比价
     var q1 = 0;
     for (var ni = 0; ni < needs.length; ni++) if (Number(needs[ni].itemId) === 2) q1 += Number(needs[ni].need) || 0;
+    // 捐面包断货：按「吃面包 + 医疗包能回多少体力」算出真正要买多少 Q1（用户口径 2026-12-06）
+    var ep = null;
+    try { ep = await energyPotential(); } catch (e) { ep = null; }
+    if (ep && ep.ok) {
+      log('info', 'SUPPLY', '体力潜力：现在 ' + fmtNum(ep.energy) + '/' + fmtNum(ep.maxEnergy)
+        + ' · 吃面包 ' + ep.eatUsed + ' 口（Q5×' + (ep.perQ[5] || 0) + ' Q4×' + (ep.perQ[4] || 0) + ' …）= +' + fmtNum(ep.eatEnergy)
+        + ' · 医疗包 ' + ep.medic + ' 个 = +' + fmtNum(ep.medicEnergy)
+        + ' ⇒ 能练 ' + ep.trains + ' 次，需 Q1×' + ep.q1Need + '（现有 ' + ep.q1Have + '，缺 ' + ep.q1Short + '）');
+      if (ep.q1Short > 0) q1 = ep.q1Short;
+    }
     if (!q1) q1 = Number(needs[0].need) || 300;
-    var localGold = Number(plan.goldNeed);
+    // 没机票就只能本地买（用户口径：如果没机票则只能本地购买）
+    var noTicket = !!(ep && ep.ok && !ep.ticketQ);
+    if (noTicket) log('info', 'SUPPLY', '仓库里没有机票：这一轮只能在本国市场买 Q1');
+    // 2026-12-06 修：localGold 必须与 q1 同口径（本地单价 × q1），
+    // 否则「本地全买（310 个的价）」和「飞过去买（1610 个的价）」拿来相减会算出假负数
+    var localUnitG = (cmp && cmp.local && cmp.local.unitGold != null) ? Number(cmp.local.unitGold) : null;
+    var localGold = (localUnitG != null && isFinite(localUnitG)) ? (localUnitG * Number(q1)) : Number(plan.goldNeed);
     // ② 全网实时比价（fresh=true 清汇率与报价缓存，玩家市场随时变）
     var cmp = null;
     try { cmp = await xmCompare(2, 1, q1, true); } catch (e) { cmp = null; }
@@ -4031,7 +4156,7 @@ function buildPurchaseRows(input) {
       var flyOn = (cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoFly !== false);
       var needQ = Number(tp && tp.ticket && tp.ticket.q) || 0;
       // 值得飞的门槛：省下 > 0.2 G + 5%，且票档 ≥ Q3（用户口径：Q1/Q2 耗能太多不划算）
-      var worth = saveG != null && saveG > (0.2 + 0.05 * (isFinite(localGold) ? localGold : 0)) && tp && tp.ok && tp.region && needQ >= 3;
+      var worth = !noTicket && saveG != null && saveG > (0.2 + 0.05 * (isFinite(localGold) ? localGold : 0)) && tp && tp.ok && tp.region && needQ >= 3;
       if (flyOn && worth && !AUTO.flew) {
         AUTO.flew = true;
         log('info', 'RESTOCK', '值得飞：' + (best.name || '?') + '（票 Q' + needQ + '）→ ' + (tp.region.name || '?'));
@@ -8133,6 +8258,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     confirmIp: confirmIp,
     mount: mountPanel,
     vpn: { rotate: vpnRotate, list: vpnList, state: vpnState },
+    energy: { potential: energyPotential, plan: energyPotential },
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
