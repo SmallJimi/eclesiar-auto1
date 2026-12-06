@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.46
+// @version      0.5.48
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.46';
+  var VERSION = '0.5.48';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3627,10 +3627,30 @@ function buildPurchaseRows(input) {
     var originId0 = Number((mm.origin && mm.origin.country_id) || 0) || null;
     var originRegion = Number((mm.origin && mm.origin.region_id) || 0) || null;
     var hereId0 = (locInfo() || {}).countryId || null;
+    // 这单的货物是不是机票（是的话那档票一张都不能拿来飞）
+    var cargoTkQ = (isTicketItem(mm.item && mm.item.id) && mm.item && Number(mm.item.quality)) ? Number(mm.item.quality) : null;
+    async function pickLegQ(map) {
+      if (!cargoTkQ) return 0;                     // 不是货票的事：照旧交给服务端自动挑
+      for (var q = 5; q >= 1; q--) { if (q === cargoTkQ) continue; if (Number(map[q] || 0) > 0) return q; }
+      return null;
+    }
+    if (cargoTkQ) {
+      var m0 = await ticketInvCount(true);
+      var otherN = 0;
+      for (var qq = 1; qq <= 5; qq++) { if (qq !== cargoTkQ) otherN += Number(m0[qq] || 0); }
+      if (otherN < 2) {
+        out.code = 'E_COURIER_TICKET_RESERVED';
+        out.note = '这单要交的就是 Q' + cargoTkQ + ' 机票，仓库存的非货票只有 ' + otherN + ' 张（两段路各要一张）：先不飞，免得把货票烧掉';
+        log('warn', '赚金币', '快递 #' + id + ' 先不飞：' + out.note);
+        return out;
+      }
+    }
+    var legQ0 = (await pickLegQ(await ticketInvCount(true)));
     if (originId0 && originRegion && hereId0 !== originId0) {
       try {
-        var tv0 = await travelTo(originRegion, 0);
-        out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null });
+        var tv0 = await travelTo(originRegion, legQ0);
+        out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null, ticket: (tv0 && tv0.ticket) });
+        try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
         if (!tv0 || !tv0.ok) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = (tv0 && tv0.code) || ''; return out; }
         await new Promise(function (res) { setTimeout(res, 1500); });
       } catch (e) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = String((e && e.message) || e); return out; }
@@ -3646,9 +3666,22 @@ function buildPurchaseRows(input) {
     if (hereId !== destId || !destRegion) {
       try { var tp = await travelPlanTo(destId); if (tp && tp.ok && tp.region) destRegion = destRegion || Number(tp.region.id); } catch (e) { }
     }
+    // 接单会送一张票（可能正好是货票），所以这一段重新数一遍非货票
+    var legQ1 = legQ0;
+    try {
+      var m1 = await ticketInvCount(true);
+      var lq = await pickLegQ(m1);
+      if (cargoTkQ && lq == null) {
+        out.code = 'E_COURIER_TICKET_RESERVED';
+        out.note = '接完单手里已经没有非货票了（不能拿要交的 Q' + cargoTkQ + ' 去飞）：这单先不飞，回头补一张票再交货';
+        log('warn', '赚金币', '快递 #' + id + ' 停在出发国：' + out.note);
+        return out;
+      }
+      if (lq != null) legQ1 = lq;
+    } catch (e) { }
     if (destRegion) {
       try {
-        var tv = await travelTo(destRegion, 0);
+        var tv = await travelTo(destRegion, legQ1);
         out.steps.push({ step: 'travel', region: destRegion, code: (tv && tv.code) || null, ticket: (tv && tv.ticket) });
         if (!tv || !tv.ok) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = (tv && tv.code) || ''; return out; }
         await new Promise(function (res) { setTimeout(res, 1500); });
@@ -3778,6 +3811,9 @@ function buildPurchaseRows(input) {
         var itemId = Number((m.item && m.item.id) || 0) || null;
         var itemQ = Number((m.item && m.item.quality) || 0) || null;
         var qty = Number(m.quantity || 0) || null;
+        // 2026-12-06 Human：这单的「货物」本身可能就是机票 —— 飞的时候绝对不能用这一档，
+        //   服务端 ticket=0 会自动挑库存里最好的那张，正好会把货烧掉，落地就没票交了
+        var cargoTkQ = (isTicketItem(itemId) && itemQ) ? Number(itemQ) : null;
         var ourTrip = 0, tripErr = null, tripToOrigin = null, tripToDest = null;
         if (originId && hereId && originId !== hereId) {
           try { var tc = await tripCostTo(originId); if (tc && tc.ok) { tripToOrigin = Number(tc.totalGold || 0); } else { tripErr = (tc && tc.code) || 'E_TRIP'; } } catch (e) { tripErr = 'ERR'; }
@@ -3794,7 +3830,7 @@ function buildPurchaseRows(input) {
         // cargo 是 guild 出货的估值，不进退款也不进我们的账；所以净值 = 报酬 − 我方飞过去的机票
         var net = pay - ourTrip;
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
-          ourTripGold: ourTrip, tripErr: tripErr, ticketGranted: tkq || null, originId: originId, originName: (m.origin && m.origin.name) || '',
+          ourTripGold: ourTrip, tripErr: tripErr, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
           destId: destId, destName: (m.destination && m.destination.name) || '',
           itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: net > 0.05 });
       }
@@ -3837,15 +3873,14 @@ function buildPurchaseRows(input) {
       log('info', '模式', '练级模式正在跑，赚金币这一轮不动手（两个模式二选一）');
       return { ok: false, code: 'E_LEVEL_MODE_RUNNING', note: '练级模式正在运行' };
     }
-    var p = await minePlan();
+    var p = null;    // 2026-12-06 挖金矿从界面移除，这里也不再算它（省掉一次 53 国扫描）
     var c = await courierScan();
     var needTrips = 0;
     (c.rows || []).forEach(function (r) { if (r.worth === true) needTrips++; });
     var firstTk = null;
     (c.rows || []).forEach(function (r) { if (r.worth === true && firstTk == null && r.tkq) firstTk = r.tkq; });
     var bulk = needTrips ? await bulkTicketPlan(needTrips, firstTk) : { ok: false, code: 'E_TICKET_NO_NEED' };
-    log('info', '赚金币', '矿场：' + (p.countryId ? ('目标国 ' + p.countryId + '，机票成本 ' + (p.trip && p.trip.ok ? fmtNum(p.trip.totalGold) + ' G' : '未知')) : '没有目标国')
-      + '；快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单') : ('读不到（' + c.code + '）'))
+    log('info', '赚金币', '快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单') : ('读不到（' + c.code + '）'))
       + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
     // 快递开关开着 + 今日没到上限 → 真做一单（接单 → 飞交货地 → 交货）
     var didOne = null;
@@ -4142,7 +4177,7 @@ function buildPurchaseRows(input) {
     var j = await resp.json().catch(function () { return null; });
     var okCode = Number(j && j.code) === 200;
     var d = (j && j.data) || {};
-    log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q : '无') + '）' : '飞行被拒：' + ((j && j.description) || resp.status)));
+    log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q + '（指定档）' : '自动挑库存里最好的一张') + '）' : '飞行被拒：' + ((j && j.description) || resp.status)));
     if (okCode) {
       // 2026-12-06：到岸后必须先刷新「我在哪、当地用什么币」——换汇/买货都靠它，
       //   否则会拿出发国的币种去付目的地的账（Human 说的「到岸换汇」就是这个坑）。
@@ -6012,6 +6047,8 @@ function buildPurchaseRows(input) {
     return (list && list.length) ? list.slice(0) : [];
   }
   function goldOrderOn() {
+    // 挖金矿已从界面移除，优先级里不再算它（老存档里的 mine 直接忽略）
+    try { if (Array.isArray(cfg.ui.goldOrder)) cfg.ui.goldOrder = cfg.ui.goldOrder.filter(function (x) { return x !== 'mine'; }); } catch (e) { }
     var list = goldOrderList();
     var has = { mine: !!(cfg.ui && cfg.ui.autoMine === true), courier: !!(cfg.ui && cfg.ui.autoCourier === true) };
     var on = list.filter(function (x) { return has[x] === true; });
@@ -6019,6 +6056,7 @@ function buildPurchaseRows(input) {
     return on;
   }
   function goldOrderText() {
+    try { if (Array.isArray(cfg.ui.goldOrder)) cfg.ui.goldOrder = cfg.ui.goldOrder.filter(function (x) { return x !== 'mine'; }); } catch (e) { }
     var lab = { mine: '挖金矿', courier: '快递任务' };
     var on = goldOrderOn();
     if (!on.length) return '优先级：都关着';
@@ -6071,23 +6109,11 @@ function buildPurchaseRows(input) {
       return '<div class="ecl-row"><button data-act="' + act + '" class="ecl-btn ecl-goldbtn">' + btn + '</button>'
         + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">' + right + '</span></div>';
     }
-    var pm = state.goldMine || null;
     var cc = state.courier || null;
     var cur = locInfo();
-    var shiftTxt = mineShiftChoice() === 1 ? '只做 1 小时' : (mineShiftChoice() === 2 ? '只做 2 小时' : '自动择优');
     var rows = [];
-    // 挖金矿：按钮 + 开关 + 手填 1/2 小时（不填＝自动择优）
-    rows.push(head('挖金矿', 'mineRun',
-      '<span class="ecl-sub">' + (am ? '自动' : '只算') + '</span>'
-      + sw(am, 'mine')
-      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3.4em;text-align:center" maxlength="1" inputmode="numeric" placeholder="1或2" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
-      + '<span class="ecl-sub">小时</span>'
-    ));
-    var mineReg = (pm && pm.mining && pm.mining.nextRegion && pm.mining.nextRegion.name) || '';
-    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt
-      + (mineReg ? ' · 矿区 ' + mineReg : '')
-      + ' · 要飞的国家 ' + String((pm && pm.countryId) || cur.countryId || '—')
-      + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
+    // 2026-12-06 Human：「挖金矿的功能做不出来的话，就把它从脚本界面移除吧」
+    //   站点开工走 socket（MiningRegionUpdate / miningResult），没有 REST 写接口，脚本点不了 ⇒ 整块从界面移除
     // 快递任务
     var cMax = Number((cfg.p1 && cfg.p1.bread && cfg.p1.bread.courierMax) || 20);
     if (!isFinite(cMax) || cMax <= 0) cMax = 20;
@@ -6103,7 +6129,7 @@ function buildPurchaseRows(input) {
     if (cc && cc.rows && cc.rows.length) {
       for (var gi = 0; gi < cc.rows.length && gi < 3; gi++) {
         var gr = cc.rows[gi];
-        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (gr.id != null ? gr.id : gi) + ' ' + (gr.originName || '?') + ' → ' + (gr.destName || '?') + ' · 报酬 ' + fmtNum(gr.pay) + ' G · 货钱 ' + fmtNum(gr.cargoGold) + ' G · 我方净值 ' + (gr.net >= 0 ? '+' : '') + fmtNum(gr.net) + ' G' + (gr.worth ? '（值得）' : '（不划算）')) + '</span></div>');
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (gr.id != null ? gr.id : gi) + ' ' + (gr.originName || '?') + ' → ' + (gr.destName || '?') + ' · 报酬 ' + fmtNum(gr.pay) + ' G · 货钱 ' + fmtNum(gr.cargoGold) + ' G · 我方净值 ' + (gr.net >= 0 ? '+' : '') + fmtNum(gr.net) + ' G' + (gr.worth ? '（值得）' : '（不划算）') + (gr.cargoTkQ ? (' · 货是 Q' + gr.cargoTkQ + ' 机票，飞时避开这档') : '')) + '</span></div>');
       }
     }
     // 机票：功能键（算一次票钱）+ 模式下拉 + 「优先 → 范围」两个一格
