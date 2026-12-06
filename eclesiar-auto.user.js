@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.18
+// @version      0.5.19
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.18';
+  var VERSION = '0.5.19';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3952,9 +3952,26 @@ function buildPurchaseRows(input) {
     var mid = Math.floor(vals.length / 2);
     return vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
   }
+  // 口数上限相关的内部判据（2026-12-06 用户口径）：一口的能量 = 10 × 质量，
+  // 每天能吃的口数是硬上限；口数不够把体力补满时，买高档等于把有限口数换成更多体力，不算冤大头。
+  function priceSlotInfo() {
+    try {
+      var sn0 = state.snapshot || {};
+      var bars0 = autoBars(sn0) || {};
+      function pickPos2() { for (var ai2 = 0; ai2 < arguments.length; ai2++) { var vv2 = Number(arguments[ai2]); if (isFinite(vv2) && vv2 > 0) return vv2; } return 0; }
+      var slots = pickPos2(bars0.food_limit, sn0.maxFood, sn0.food, bars0.max_food_limit);
+      var maxE = pickPos2(bars0.max_energy, sn0.maxEnergy, bars0.maxEnergy);
+      var en = Math.max(0, Number(bars0.energy != null && Number(bars0.energy) > 0 ? bars0.energy : (sn0.energy || 0)));
+      var demand = (maxE > 0 && en >= 0) ? Math.max(0, maxE - en) : 0;
+      return { slots: slots, demand: demand, maxEnergy: maxE, energy: en, slotBound: (slots > 0 && demand > slots * 10) };
+    } catch (e) { return { slots: 0, demand: 0, slotBound: false }; }
+  }
   function priceAdvice() {
     var offers = state.p2Offers || [];
+    var out0 = priceSlotInfo();
+    var offersX = offers;
     var out = { ok: false, rows: [], note: '' };
+    out.slots = out0.slots; out.demand = out0.demand; out.slotBound = out0.slotBound;
     if (!offers.length) { out.note = '还没扫过市场'; return out; }
     var best = {};
     for (var i = 0; i < offers.length; i++) {
@@ -3991,8 +4008,13 @@ function buildPurchaseRows(input) {
     // 这种情形下「每练成本比 Q1 贵」就不是冤大头，判据要让位给 slotBound。
     try {
       var bars0 = autoBars(state.snapshot) || {};
-      var slots0 = Number(bars0.food_limit);
-      var maxE0 = Number(bars0.max_energy), en0 = Number(bars0.energy);
+      var sn0 = state.snapshot || {};
+      // 快照是扁平的（energy/maxEnergy/food/maxFood 直接在顶层），autoBars 的字段名不一样，两个都试
+      // 取第一个「有意义」的值：autoBars 可能给 0，这时要退回快照顶层的 maxFood/maxEnergy/energy
+      function pickPos() { for (var ai = 0; ai < arguments.length; ai++) { var vv = Number(arguments[ai]); if (isFinite(vv) && vv > 0) return vv; } return 0; }
+      var slots0 = pickPos(bars0.food_limit, sn0.maxFood, sn0.food, bars0.max_food_limit);
+      var maxE0 = pickPos(bars0.max_energy, sn0.maxEnergy, bars0.maxEnergy);
+      var en0 = Math.max(0, Number(bars0.energy != null && Number(bars0.energy) > 0 ? bars0.energy : (sn0.energy || 0)));
       var demand0 = (isFinite(maxE0) && isFinite(en0)) ? Math.max(0, maxE0 - en0) : 0;
       var slotBound = isFinite(slots0) && slots0 > 0 && demand0 > slots0 * 10;
       out.slotBound = slotBound;
