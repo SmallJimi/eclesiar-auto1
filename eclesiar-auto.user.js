@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.4
+// @version      0.5.5
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.4';
+  var VERSION = '0.5.5';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2123,9 +2123,14 @@ function buildPurchaseRows(input) {
       '  <div class="ecl-sec ecl-mods" style="display:none"></div>',
       '  <div class="ecl-acts">',
       '    <span class="ecl-act"><button data-act="autoRun" class="ecl-btn primary">▶ 开始</button><span class="ecl-hint" style="display:none">点一下自动跑全套，再点一下停</span></span>',
-      '    <span class="ecl-act"><button data-act="expLog" class="ecl-btn">导出日志</button><span class="ecl-hint" style="display:none">卡住时点这个，把整包日志发我</span></span>',
+      '    <span class="ecl-act"><button data-act="logView" class="ecl-btn">日志</button><span class="ecl-hint" style="display:none">点开看完整日志，里面能导出/复制</span></span>',
       '  </div>',
-      '  <div class="ecl-log" data-act="foldLog" title="点一下展开 / 收起日志"></div>',
+      // 2026-12-06 Human：日志改成「第二层」——主界面只有「日志」按钮，点进来才是整页
+      '  <div class="ecl-logpage">',
+      '    <div class="ecl-row"><button data-act="logBack" class="ecl-btn">← 返回</button><span class="ecl-sub" style="margin-left:6px">日志（最近 200 条，可滚动）</span></div>',
+      '    <div class="ecl-logbig"></div>',
+      '    <div class="ecl-acts" style="margin:6px 0 0"><span class="ecl-act"><button data-act="expLog" class="ecl-btn">导出日志</button></span><span class="ecl-act"><button data-act="copyLog" class="ecl-btn">复制日志</button></span></div>',
+      '  </div>',
       '  <div class="ecl-foot">来源图例：接口=服务端真值 · DOM=页面兜底 · 推断=字段推导</div>',
       '</div>'
     ].join('');
@@ -2153,6 +2158,18 @@ function buildPurchaseRows(input) {
       /* #161 界面精简：面板只剩「开始/停止」「导出日志」两个动作，另保留多号同 IP 的人工确认条 */
       if (act === 'expLog') { downloadLogFile(); }
       else if (act === 'autoRun') { autoToggle(); }
+      else if (act === 'logView') {
+        cfg.ui = cfg.ui || {};
+        cfg.ui.logView = true;
+        render();
+        renderLogPage();
+      }
+      else if (act === 'logBack') {
+        cfg.ui = cfg.ui || {};
+        cfg.ui.logView = false;
+        render();
+      }
+      else if (act === 'copyLog') { copyLog(); }
       else if (act === 'foldLog') {
         try {
           cfg.ui = cfg.ui || {};
@@ -4113,7 +4130,8 @@ function buildPurchaseRows(input) {
     var verBox = el.root.querySelector('.ecl-ver');
     if (verBox) verBox.innerHTML = updateHtml();
     var html = [];
-    html.push('<div class="ecl-row"><button data-act="settingsToggle" class="ecl-btn sm">' + (uiOpen ? '收起设置' : '设置') + '</button></div>');
+    // 2026-12-06 Human：「设置的按钮能否大一圈」——用专门的 ecl-btn-lg（比 ecl-btn 大一档）
+    html.push('<div class="ecl-row"><button data-act="settingsToggle" class="ecl-btn ecl-btn-lg">' + (uiOpen ? '收起设置' : '设置') + '</button></div>');
     for (var i = 0; i < BREAD_PANEL_ROWS.length; i++) {
       var r = BREAD_PANEL_ROWS[i];
       if (r.s === 1 && !uiOpen) continue;
@@ -4233,6 +4251,7 @@ function buildPurchaseRows(input) {
       return '<div class="ecl-li ' + esc(l.lv) + '"><span>' + esc(l.t) + '</span> <em>' + esc(l.mod) + '</em> ' + esc(l.msg) + '</div>';
     }).join('') || '<div class="ecl-li">（暂无日志）</div>';
     box.scrollTop = box.scrollHeight;
+    if (cfg.ui && cfg.ui.logView) renderLogPage();
   }
 
   function renderP1Safe() { renderP1SafeRaw(); hideDiagRows(); }
@@ -4264,6 +4283,19 @@ function buildPurchaseRows(input) {
       else if (b.classList.contains('ecl-runon')) b.classList.remove('ecl-runon');
     } catch (e) { }
   }
+  // 2026-12-06 Human：整页日志——进页面时滚到底，之后每条日志实时追加
+  function renderLogPage() {
+    try {
+      if (!el.root) return;
+      var box = el.root.querySelector('.ecl-logbig');
+      if (!box) return;
+      var last = state.logs.slice(-200);
+      box.innerHTML = last.map(function (l) {
+        return '<div class="ecl-li ' + esc(l.lv) + '"><span>' + esc(l.t) + '</span> <em>' + esc(l.mod) + '</em> ' + esc(l.msg) + '</div>';
+      }).join('') || '<div class="ecl-li">（暂无日志）</div>';
+      box.scrollTop = box.scrollHeight;
+    } catch (e) { }
+  }
   function applyLogFold() {
     try {
       if (!el.root) return;
@@ -4273,7 +4305,16 @@ function buildPurchaseRows(input) {
       else box.classList.remove('ecl-lg');
     } catch (e) { }
   }
-  function render() { renderRaw(); hideDiagRows(); ensureDiagObserver(); syncRunBtn(); applyLogFold(); }
+  function render() {
+    renderRaw(); hideDiagRows(); ensureDiagObserver(); syncRunBtn(); applyLogFold();
+    try {
+      if (el.root) {
+        if (cfg.ui && cfg.ui.logView) el.root.classList.add('ecl-logmode');
+        else el.root.classList.remove('ecl-logmode');
+      }
+      if (cfg.ui && cfg.ui.logView) renderLogPage();
+    } catch (e) { }
+  }
 
   function renderRaw() {
     if (!el.root) return;
@@ -5510,9 +5551,14 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-btn.primary{border-color:#2f6f3f;background:#1d3323;color:#7ee787}',
       '#ecl-auto-panel .ecl-btn.danger{border-color:#6b2b2b;background:#2a1616;color:#ffb3b3}',
       '#ecl-auto-panel .ecl-btn.sm{margin-left:6px;padding:1px 6px;flex:0 0 auto}',
-      // 2026-12-06 Human：「日志框不见了，脚本在做什么完全不知道」——恢复成 3 行小窗，点一下展开
-      '#ecl-auto-panel .ecl-log{display:block;max-height:58px;overflow:auto;background:#12151a;border:1px solid #232830;border-radius:6px;padding:4px 6px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;line-height:1.5;cursor:pointer}',
-      '#ecl-auto-panel .ecl-log.ecl-lg{max-height:190px}',
+      // 2026-12-06 Human：日志是第二层——主界面不占地方，点「日志」才整页显示
+      '#ecl-auto-panel .ecl-logpage{display:none}',
+      '#ecl-auto-panel .ecl-logpage .ecl-logbig{max-height:min(56vh,420px);overflow:auto;background:#12151a;border:1px solid #232830;border-radius:6px;padding:5px 7px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;line-height:1.6}',
+      '#ecl-auto-panel.ecl-logmode .ecl-logpage{display:block}',
+      '#ecl-auto-panel.ecl-logmode .ecl-body > *:not(.ecl-logpage){display:none}',
+      '#ecl-auto-panel.ecl-logmode .ecl-acts{display:none}',
+      '#ecl-auto-panel.ecl-logmode .ecl-logpage .ecl-acts{display:flex}',
+      '#ecl-auto-panel .ecl-btn.ecl-btn-lg{padding:6px 14px;font-size:12.5px;border-radius:8px}',
       '#ecl-auto-panel .ecl-btn.ecl-runon{border-color:#8b2f2f;background:#3a1d1d;color:#ff9b9b}',
       '#ecl-auto-panel .ecl-li{color:#9aa4b0;white-space:pre-wrap;word-break:break-all}',
       '#ecl-auto-panel .ecl-li span{color:#5d6672}',
