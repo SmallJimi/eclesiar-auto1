@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.2
+// @version      0.5.3
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.2';
+  var VERSION = '0.5.3';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2575,6 +2575,38 @@ function buildPurchaseRows(input) {
   }
 
   // 机票选档（2026-12-06 Human：只在 Q5/Q4/Q3 里选，Q1/Q2 耗体力太狠；仓库没票时本国买一张也要算）
+  // 2026-12-06 Human：机票按「当前市场同档最低价」计价 —— 仓库里的票也是钱买的（或等值掉落的）
+  //   以前硬编码 xmMinOffer(countryId, 14, q)：item 14 只有 Q1，Q2–Q5 永远查不到价 ⇒ 高价档一律算成 null。
+  //   这里改成按「品名含 ticket + 同 quality」在市场里取最低价，只读一次全量挂单，1 分钟缓存。
+  var ticketMktCache = {};
+  async function ticketMktMap(countryId) {
+    var cid = Number(countryId);
+    var key = cid ? String(cid) : 'cur';
+    var now = Date.now();
+    var c0 = ticketMktCache[key];
+    if (c0 && (now - c0.at) < 60000) return c0.map;
+    var body = cid ? ('countryid=' + encodeURIComponent(String(cid)) + '&limit=500') : 'limit=500';
+    var resp = await rawFetch(API + '/market/get', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body
+    });
+    var j = await resp.json();
+    var offers = (j && j.data && j.data.offers) || [];
+    var map = {};
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i] || {};
+      var nm = String(o.name || (o.item && o.item.name) || '');
+      if (!/ticket/i.test(nm)) continue;
+      var qq = Number(o.quality != null ? o.quality : (o.item && o.item.quality));
+      var v = Number(o.value);
+      if (!isFinite(qq) || qq <= 0 || !isFinite(v) || v <= 0) continue;
+      var curId = (o.currency && Number(o.currency.id)) || null;
+      if (!map[qq] || v < map[qq].value) map[qq] = { value: v, curId: curId, offerId: String(o.id) };
+    }
+    ticketMktCache[key] = { at: now, map: map };
+    return map;
+  }
   async function tripPlanFor(countryId, curId) {
     var maxE = Number(state.snapshot && state.snapshot.maxEnergy) || 600;
     var eg = countryId ? await energyPerGoldUnit(countryId, curId) : null;
@@ -2588,19 +2620,50 @@ function buildPurchaseRows(input) {
       var pct = TICKET_ENERGY_PCT[q] != null ? TICKET_ENERGY_PCT[q] : 0;
       var energy = maxE * pct;
       var energyGold = eg ? eg.perE * energy : null;
-      var ticketGold = null, ticketLocal = null, stock = 0;
-      // 仓库里已有这一档票 → 票价 0（票是之前领/买的，飞行只花体力）
-      if (invTk && Number(invTk[q]) > 0) { ticketGold = 0; ticketLocal = 0; stock = Number(invTk[q]); }
-      else if (countryId) {
-        var mo = await xmMinOffer(countryId, 14, q);
-        if (mo.best && mo.best.value != null) {
-          var rate = await fxRateFor(mo.best.curId || curId);
-          if (rate != null) { ticketGold = Number(mo.best.value) * rate; ticketLocal = Number(mo.best.value); }
-          stock = mo.supply;
+      var ticketGold = null, ticketLocal = null, stock = 0, ticketFromStock = false, ticketEst = null;
+      if (invTk && Number(invTk[q]) > 0) {
+        // 2026-12-06 Human：仓库里的票不是 0 成本 —— 按当前市场同档最低价计（机会成本），
+        //   兑换码送的 / 升级掉落的都一样。查不到同档价时退而用「任意档最低价」当代理，并在行里标 proxy。
+        stock = Number(invTk[q]);
+        ticketFromStock = true;
+        var tm = null;
+        try { tm = await ticketMktMap(countryId); } catch (e) { tm = null; }
+        var band = (tm && tm[q]) ? Number(tm[q].value) : null;
+        var bandCur = (tm && tm[q] && tm[q].curId) ? tm[q].curId : curId;
+        if (band == null && tm) {
+          var lowest = null, lowestCur = curId;
+          for (var tq in tm) {
+            if (!Object.prototype.hasOwnProperty.call(tm, tq)) continue;
+            var cv = Number(tm[tq].value);
+            if (!isFinite(cv)) continue;
+            if (lowest == null || cv < lowest) { lowest = cv; lowestCur = tm[tq].curId || curId; }
+          }
+          if (lowest != null) { band = lowest; bandCur = lowestCur; ticketEst = 'proxy'; }
+        }
+        if (band != null) {
+          ticketLocal = band;
+          var tRate = await fxRateFor(bandCur);
+          ticketGold = (tRate != null && isFinite(Number(tRate))) ? band * Number(tRate) : null;
+        } else {
+          ticketLocal = null;
+          ticketGold = null;
+          ticketEst = 'unknown';
         }
       }
-      var total = (ticketGold != null || energyGold != null) ? ((ticketGold || 0) + (energyGold || 0)) : null;
-      var row = { q: q, pct: pct, energy: energy, energyGold: energyGold, ticketLocal: ticketLocal, ticketGold: ticketGold, stock: stock, totalGold: total };
+      else if (countryId) {
+        // 2026-12-06：按 quality 查（ticketMktMap 已按品名+quality 归好类），不再写死 item_id=14
+        var tmx = null;
+        try { tmx = await ticketMktMap(countryId); } catch (e) { tmx = null; }
+        var mrow = (tmx && tmx[q]) ? tmx[q] : null;
+        if (mrow && isFinite(Number(mrow.value))) {
+          var rate2 = await fxRateFor(mrow.curId || curId);
+          if (rate2 != null) { ticketGold = Number(mrow.value) * Number(rate2); ticketLocal = Number(mrow.value); }
+          stock = 1;
+        }
+      }
+      // 2026-12-06：票价没拿到就不算总价（否则「没票的档」会只剩能量成本，看着最便宜，其实飞不了）
+      var total = (ticketGold != null) ? (Number(ticketGold) + Number(energyGold || 0)) : null;
+      var row = { q: q, pct: pct, energy: energy, energyGold: energyGold, ticketLocal: ticketLocal, ticketGold: ticketGold, stock: stock, totalGold: total, ticketFromStock: ticketFromStock, ticketEst: ticketEst, available: (total != null) };
       rows.push(row);
       // 只有票价真拿到了才算候选：Q5 的 pct=0 会让 total 变成 0，看着最便宜但其实是没货
       if (ticketGold != null && total != null && (bestRow == null || total < bestRow.totalGold)) bestRow = row;
@@ -2610,15 +2673,17 @@ function buildPurchaseRows(input) {
       // 但不藏数字：把它的总成本也算出来，让面板能说"只剩 Q1，飞一趟 ≈ X G，要不要飞由比价定"。
       var lowQ = null;
       for (var lq = 1; lq <= 2; lq++) {
-        var mo2 = countryId ? await xmMinOffer(countryId, 14, lq) : { best: null, supply: 0 };
-        if (!mo2.best || mo2.best.value == null) continue;
-        var rt2 = await fxRateFor(mo2.best.curId || curId);
+        var tmL = null;
+        try { tmL = countryId ? await ticketMktMap(countryId) : null; } catch (e) { tmL = null; }
+        var m2 = (tmL && tmL[lq]) ? tmL[lq] : null;
+        if (!m2 || !isFinite(Number(m2.value))) continue;
+        var rt2 = await fxRateFor(m2.curId || curId);
         if (rt2 == null) continue;
         var pct2 = TICKET_ENERGY_PCT[lq] != null ? TICKET_ENERGY_PCT[lq] : 0;
         var e2 = maxE * pct2;
         var eg2 = eg ? eg.perE * e2 : null;
-        var tk2 = Number(mo2.best.value) * rt2;
-        lowQ = { q: lq, pct: pct2, energy: e2, energyGold: eg2, ticketGold: tk2, stock: mo2.supply, totalGold: tk2 + (eg2 || 0), notRecommended: true };
+        var tk2 = Number(m2.value) * Number(rt2);
+        lowQ = { q: lq, pct: pct2, energy: e2, energyGold: eg2, ticketGold: tk2, ticketLocal: Number(m2.value), stock: 1, totalGold: tk2 + (eg2 || 0), notRecommended: true };
         break;
       }
       var resLow = { ok: false, code: 'E_TICKET_ONLY_LOWQ', q: 5, pct: TICKET_ENERGY_PCT[5] || 0, energy: 0, energyGold: null, ticketGold: null, totalGold: null, energyQ: eg ? eg.q : null, options: rows, lowQ: lowQ };
