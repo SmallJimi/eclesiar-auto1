@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.28
+// @version      0.5.31
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.28';
+  var VERSION = '0.5.31';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -1454,6 +1454,7 @@
     res.notes = notes;
     state.p2 = res;
     state.p2Offers = offers;
+    try { mhRecordScan(cfg.p2.countryId != null ? cfg.p2.countryId : (mktId || snap.countryId), offers); } catch (e) { }
     state.p2At = Date.now();   // 快照时间戳：买卖执行前的「自动补扫」按它判陈旧（>5 分钟就重扫）
     log('ok', 'P2', '扫描 ' + res.totalOffers + ' 条 / ' + res.groups + ' 组（' + res.profile + ' 口径）→ 推荐 ' + res.allCandidates + ' 组，不推 ' + res.rejected.length + ' 组');
     if (res.fxMissing) log('warn', 'P2', res.fxMissing + ' 组缺汇率（cfg.p2.fx），已降级不推');
@@ -2922,6 +2923,8 @@ function buildPurchaseRows(input) {
       });
       var j = await resp.json();
       var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
+      // 2026-12-06 Human：这里是全量挂单最全的一处（比价会扫 53 国），顺手全部入库（同国 10 分钟节流）
+      try { mhRecordScan(countryId, of); } catch (e) { }
       var best = null, sup = 0, curId = null;
       for (var i = 0; i < of.length; i++) {
         var o = of[i];
@@ -2949,6 +2952,7 @@ function buildPurchaseRows(input) {
         var mo = await xmMinOffer(c.id, itemId, q);
         if (!mo.best) return null;
         var curId = mo.best.curId || mo.curId || c.curId;
+        try { mhRecordMeta(c.id, c.name, curId, c.curName); } catch (e) { }
         var rate = await fxRateFor(curId);
         if (rate == null) return { ...c, curId: curId, unitLocal: mo.best.value, unitGold: null, supply: mo.supply, offerId: mo.best.id };
         return { id: c.id, name: c.name, curId: curId, curName: c.curName, unitLocal: mo.best.value, unitGold: mo.best.value * rate, rate: rate, supply: mo.supply, offerId: mo.best.id };
@@ -3942,7 +3946,7 @@ function buildPurchaseRows(input) {
       var j = await resp.json();
       var arr = (j && Array.isArray(j.data)) ? j.data : [];
       for (var i = 0; i < arr.length; i++) { var rt = Number(arr[i].rate); if (isFinite(rt) && rt > 0 && (r == null || rt < r)) r = rt; }
-      if (r != null) { fxCache.at = Date.now(); fxCache.rates[key] = r; }
+      if (r != null) { fxCache.at = Date.now(); fxCache.rates[key] = r; try { mhRecordFx(key, r); } catch (e) { } }
       // 2026-12-06：比对 53 国时每个币种都会走到这里，全打印会把日志淹掉 —— 只留本国币那行
       if (String(key) === String((state.snapshot && state.snapshot.currencyId) || 17)) {
         log('info', 'FX', '汇率 currency=' + key + '：1 本币 = ' + (r == null ? '?' : r) + ' G（SELL 盘口 ' + arr.length + ' 条）');
@@ -4241,6 +4245,251 @@ function buildPurchaseRows(input) {
     }
     return best == null ? null : { price: best, cur: cur, curId: curId }; // curId 是钱包用的键（17=PLN / 1=Gold），cur 只是显示名
   }
+  // ===== 市场历史库（IndexedDB）=====
+  // 2026-12-06 Human：后期要做「自动买卖货赚差价」，只留一份最低价不够，改为分级落库：
+  //   raw  最近 12 次全量挂单（含供量 / 进口税 / 币种）——判断「这一档现在还有多少货」
+  //   h    每个 (国家, 货物, 品质) 每小时 min/max/均价/供量/条数（留 10 天）
+  //   d    同上，按天（留 30 天）
+  //   fx   每个币种每小时/每天 折金汇率（SELL 盘口最低价）；meta 存国家→币种映射
+  // localStorage 只放小索引（旧 ecl:v1:ph 继续给现有比价用），大表放 IndexedDB（站点配额远大于 5MB）。
+  var MH_DB = 'ecl-market-db';
+  var MH_RAW_KEEP = 12, MH_H_KEEP = 240, MH_D_KEEP = 30, MH_THROTTLE_MS = 600000;
+  var mhDb = null, mhErr = '', mhLast = {};
+  function mhOpen() {
+    if (mhDb) return Promise.resolve(mhDb);
+    return new Promise(function (res, rej) {
+      try {
+        var rq = indexedDB.open(MH_DB, 1);
+        rq.onupgradeneeded = function () {
+          var db = rq.result;
+          if (!db.objectStoreNames.contains('books')) db.createObjectStore('books', { keyPath: 'k' });
+          if (!db.objectStoreNames.contains('raw')) db.createObjectStore('raw', { keyPath: 'k' });
+          if (!db.objectStoreNames.contains('fx')) db.createObjectStore('fx', { keyPath: 'k' });
+          if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'k' });
+        };
+        rq.onsuccess = function () { mhDb = rq.result; res(mhDb); };
+        rq.onerror = function () { mhErr = String(rq.error); rej(rq.error); };
+      } catch (e) { mhErr = String(e); rej(e); }
+    });
+  }
+  function mhPut(store, docs) {
+    if (!docs || !docs.length) return Promise.resolve(0);
+    return mhOpen().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(store, 'readwrite');
+        var st = tx.objectStore(store);
+        for (var i = 0; i < docs.length; i++) st.put(docs[i]);
+        tx.oncomplete = function () { res(docs.length); };
+        tx.onerror = function () { rej(tx.error); };
+      });
+    });
+  }
+  function mhGet(store, key) {
+    return mhOpen().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(store, 'readonly');
+        var rq = tx.objectStore(store).get(key);
+        rq.onsuccess = function () { res(rq.result || null); };
+        rq.onerror = function () { rej(rq.error); };
+      });
+    });
+  }
+  function mhAll(store) {
+    return mhOpen().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(store, 'readonly');
+        var rq = tx.objectStore(store).getAll();
+        rq.onsuccess = function () { res(rq.result || []); };
+        rq.onerror = function () { rej(rq.error); };
+      });
+    });
+  }
+  function mhDel(store, keys) {
+    if (!keys || !keys.length) return Promise.resolve(0);
+    return mhOpen().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction(store, 'readwrite');
+        var st = tx.objectStore(store);
+        for (var i = 0; i < keys.length; i++) st.delete(keys[i]);
+        tx.oncomplete = function () { res(keys.length); };
+        tx.onerror = function () { rej(tx.error); };
+      });
+    });
+  }
+  // 挂单 → 按 (item,quality) 聚合：min/max/加权均价/供量合计/条数 + 币种 + 最大进口税
+  function mhAggregate(offers) {
+    var map = {};
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i] || {};
+      var id = Number(o.item_id), q = Number(o.quality);
+      var v = Number(o.value), sup = Number(o.supply || 0);
+      if (!isFinite(id) || id <= 0 || !isFinite(v) || v <= 0) continue;
+      var k = id + '|' + (isFinite(q) ? q : (id - 1));
+      var b = map[k];
+      if (!b) {
+        b = map[k] = { item: id, q: (isFinite(q) ? q : (id - 1)), min: v, max: v, sup: 0, wsum: 0, w: 0, n: 0, cur: 0, tax: 0, name: String(o.name || '') };
+      }
+      if (v < b.min) b.min = v;
+      if (v > b.max) b.max = v;
+      var wt = (isFinite(sup) && sup > 0) ? sup : 1;
+      b.sup += (isFinite(sup) && sup > 0) ? sup : 0;
+      b.wsum += v * wt;
+      b.w += wt;
+      b.n += 1;
+      if (o.currency && o.currency.id) b.cur = Number(o.currency.id);
+      var tr = (o.import_tax && isFinite(Number(o.import_tax.rate)) && !o.import_tax.relief) ? Number(o.import_tax.rate) : 0;
+      if (tr > b.tax) b.tax = tr;
+    }
+    var out = [];
+    for (var kk in map) {
+      if (!Object.prototype.hasOwnProperty.call(map, kk)) continue;
+      var r = map[kk];
+      var denom = r.w ? r.w : 1;
+      out.push({ item: r.item, q: r.q, min: r.min, max: r.max, avg: r.wsum / denom, sup: r.sup, n: r.n, cur: r.cur, tax: r.tax, name: r.name });
+    }
+    return out;
+  }
+  function mhUpsertBucket(arr, idx, rec) {
+    arr = (arr && Array.isArray(arr)) ? arr : [];
+    var hit = -1;
+    for (var i = arr.length - 1; i >= 0; i--) { if (arr[i] && Number(arr[i][0]) === idx) { hit = i; break; } }
+    if (hit >= 0) {
+      var old = arr[hit];
+      arr[hit] = [idx, Math.min(Number(old[1]), rec.min), Math.max(Number(old[2]), rec.max),
+        (Number(old[3]) * Number(old[5]) + rec.avg * rec.n) / Math.max(1, Number(old[5]) + rec.n),
+        Number(old[4]) + rec.sup, Number(old[5]) + rec.n];
+    } else {
+      arr.push([idx, rec.min, rec.max, rec.avg, rec.sup, rec.n]);
+    }
+    return arr;
+  }
+  // 记录某国一次扫描（throttle：同国 10 分钟内只落一次，force 可绕过）
+  async function mhRecordScan(countryId, offers, force) {
+    try {
+      var c = Number(countryId) || 0;
+      if (!c || !offers || !offers.length) return { ok: false, code: 'E_MH_ARGS' };
+      var now = Date.now();
+      var tk = 'c:' + c;
+      if (!force && mhLast[tk] && (now - mhLast[tk]) < MH_THROTTLE_MS) return { ok: false, code: 'E_MH_THROTTLED', c: c };
+      var rows = mhAggregate(offers);
+      if (!rows.length) return { ok: false, code: 'E_MH_EMPTY', c: c };
+      var hb = Math.floor(now / 3600000), dbulk = Math.floor(now / 86400000);
+      var docs = [];
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var k = c + '|' + r.item + '|' + r.q;
+        var old = null;
+        try { old = await mhGet('books', k); } catch (e) { old = null; }
+        var h = mhUpsertBucket(old ? old.h : [], hb, r);
+        if (h.length > MH_H_KEEP) h = h.slice(h.length - MH_H_KEEP);
+        var ds = mhUpsertBucket(old ? old.d : [], dbulk, r);
+        if (ds.length > MH_D_KEEP) ds = ds.slice(ds.length - MH_D_KEEP);
+        docs.push({
+          k: k, c: c, item: r.item, q: r.q, name: r.name, cur: r.cur, tax: r.tax,
+          last: { t: now, min: r.min, max: r.max, avg: Math.round(r.avg * 1e6) / 1e6, sup: r.sup, n: r.n },
+          h: h, d: ds
+        });
+      }
+      await mhPut('books', docs);
+      // raw：最近 MH_RAW_KEEP 次全量（同一国按时间裁掉最旧的）
+      var rk = 'r:' + c + '|' + now;
+      var compact = offers.map(function (o) {
+        return [Number(o.item_id) || 0, Number(o.quality) || 0, Number(o.value) || 0, Number(o.supply) || 0,
+          (o.import_tax && isFinite(Number(o.import_tax.rate)) && !o.import_tax.relief) ? Number(o.import_tax.rate) : 0,
+          (o.import_tax && isFinite(Number(o.import_tax.origin_country_id))) ? Number(o.import_tax.origin_country_id) : 0];
+      });
+      await mhPut('raw', [{ k: rk, c: c, t: now, n: compact.length, rows: compact }]);
+      var allRaw = [];
+      try { allRaw = await mhAll('raw'); } catch (e) { allRaw = []; }
+      var mine = allRaw.filter(function (x) { return Number(x.c) === c; }).sort(function (a, b) { return Number(a.t) - Number(b.t); });
+      if (mine.length > MH_RAW_KEEP) await mhDel('raw', mine.slice(0, mine.length - MH_RAW_KEEP).map(function (x) { return x.k; }));
+      mhLast[tk] = now;
+      log('info', 'MH', '市场历史入库 ' + c + '：' + rows.length + ' 档 / ' + offers.length + ' 条挂单（库内该档 ' + docs[0].h.length + ' 小时）');
+      return { ok: true, c: c, groups: rows.length, offers: offers.length };
+    } catch (e) {
+      mhErr = String((e && e.message) || e);
+      log('warn', 'MH', '历史入库失败：' + mhErr);
+      return { ok: false, code: 'E_MH_FAIL', note: mhErr };
+    }
+  }
+  // 汇率：每币种一条 doc，小时内取最近一次、按天保留 30 天
+  async function mhRecordFx(curId, rate, force) {
+    try {
+      var cur = Number(curId) || 0, rt = Number(rate);
+      if (!cur || !isFinite(rt) || rt <= 0) return { ok: false, code: 'E_MHFX_ARGS' };
+      var now = Date.now();
+      var tk = 'fx:' + cur;
+      if (!force && mhLast[tk] && (now - mhLast[tk]) < MH_THROTTLE_MS) return { ok: false, code: 'E_MHFX_THROTTLED', cur: cur };
+      var hb = Math.floor(now / 3600000), db = Math.floor(now / 86400000);
+      var old = null;
+      try { old = await mhGet('fx', 'cur:' + cur); } catch (e) { old = null; }
+      var h = (old && Array.isArray(old.h)) ? old.h.filter(function (x) { return Number(x[0]) !== hb; }) : [];
+      h.push([hb, rt]);
+      if (h.length > MH_H_KEEP) h = h.slice(h.length - MH_H_KEEP);
+      var d = (old && Array.isArray(old.d)) ? old.d.filter(function (x) { return Number(x[0]) !== db; }) : [];
+      d.push([db, rt]);
+      if (d.length > MH_D_KEEP) d = d.slice(d.length - MH_D_KEEP);
+      await mhPut('fx', [{ k: 'cur:' + cur, cur: cur, last: { t: now, rate: rt }, h: h, d: d }]);
+      mhLast[tk] = now;
+      return { ok: true, cur: cur, rate: rt };
+    } catch (e) { mhErr = String((e && e.message) || e); return { ok: false, code: 'E_MHFX_FAIL', note: mhErr }; }
+  }
+  async function mhRecordMeta(countryId, name, curId, curName) {
+    try {
+      var c = Number(countryId) || 0;
+      if (!c) return { ok: false };
+      await mhPut('meta', [{ k: 'ctry:' + c, c: c, name: String(name || ''), cur: Number(curId) || 0, curName: String(curName || ''), t: Date.now() }]);
+      return { ok: true };
+    } catch (e) { return { ok: false, note: String((e && e.message) || e) }; }
+  }
+  async function mhSeries(countryId, item, q) {
+    var k = (Number(countryId) || 0) + '|' + (Number(item) || 0) + '|' + (q == null ? 0 : Number(q));
+    try { return await mhGet('books', k); } catch (e) { return null; }
+  }
+  async function mhReset() {
+    try {
+      if (mhDb) { try { mhDb.close(); } catch (e) { } mhDb = null; }
+      await new Promise(function (res) {
+        var rq = indexedDB.deleteDatabase(MH_DB);
+        rq.onsuccess = function () { res(true); };
+        rq.onerror = function () { res(false); };
+        rq.onblocked = function () { res(false); };
+      });
+      mhLast = {}; mhErr = '';
+      log('info', 'MH', '历史库已清空（下次扫描会自动重建）');
+      return { ok: true };
+    } catch (e) { return { ok: false, note: String((e && e.message) || e) }; }
+  }
+  async function mhStats() {
+    try {
+      var books = await mhAll('books'), raw = await mhAll('raw'), fx = await mhAll('fx'), meta = await mhAll('meta');
+      var chars = 0;
+      try { chars = JSON.stringify(books).length + JSON.stringify(raw).length + JSON.stringify(fx).length + JSON.stringify(meta).length; } catch (e) { chars = 0; }
+      var newest = 0, oldest = 0;
+      books.forEach(function (b) { var t = b.last && Number(b.last.t); if (t && (!newest || t > newest)) newest = t; if (t && (!oldest || t < oldest)) oldest = t; });
+      return {
+        ok: true, books: books.length, raw: raw.length, fx: fx.length, meta: meta.length,
+        chars: chars, kb: Math.round(chars / 102.4) / 10,
+        countries: Array.from(new Set(books.map(function (b) { return b.c; }))).length,
+        newestMinAgo: newest ? Math.round((Date.now() - newest) / 60000) : null,
+        oldestDays: oldest ? Math.round((Date.now() - oldest) / 8640000) / 10 : null,
+        err: mhErr || null
+      };
+    } catch (e) { return { ok: false, note: String((e && e.message) || e), err: mhErr || null }; }
+  }
+  // 探针：随便抓一国市场并强制入库（绕过 10 分钟 throttle）
+  async function mhScanOne(countryId) {
+    var c = Number(countryId) || Number((state.snapshot && state.snapshot.countryId) || 18);
+    var resp = await rawFetch(API + '/market/get', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'countryid=' + encodeURIComponent(String(c)) + '&limit=500'
+    });
+    var j = await resp.json();
+    var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
+    return await mhRecordScan(c, of, true);
+  }
+
   // 2026-12-06 用户口径：不是「贵也照买」，而是拿「一个 Qx 的钱能买几个 Q1」来算值不值；
   // 再跟历史价（脚本每次扫市场都记一笔，存在本地，保留 30 天）比，判断现在贵还是便宜。
   // 服务端没有公开的历史价接口（/market/stock、/market/history 都 404），所以历史由脚本自己攒。
@@ -9255,6 +9504,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     vpn: { rotate: vpnRotate, list: vpnList, state: vpnState },
     energy: { potential: energyPotential, plan: energyPotential },
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
+      market: { stats: mhStats, series: mhSeries, scanOne: mhScanOne, record: mhRecordScan, fx: mhRecordFx, all: mhAll, del: mhDel, reset: mhReset },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
