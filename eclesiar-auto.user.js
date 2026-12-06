@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.31
+// @version      0.5.34
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.31';
+  var VERSION = '0.5.34';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -1178,6 +1178,7 @@
     bindPanel();
     renderSafe();
     try { applyPanelPos(); bindPanelDrag(); } catch (e) { }
+    try { if (!(cfg.ui && cfg.ui.mktSweep === false)) mhSweepStart(); } catch (e) { }
     log('info', '面板', '已挂载 v' + VERSION + '（全自动）');
     // 2026-12-06 Human：任务开关打开时开机就自己扫一遍（不再摆「扫任务」按钮）
     setTimeout(function () {
@@ -4404,6 +4405,19 @@ function buildPurchaseRows(input) {
       var mine = allRaw.filter(function (x) { return Number(x.c) === c; }).sort(function (a, b) { return Number(a.t) - Number(b.t); });
       if (mine.length > MH_RAW_KEEP) await mhDel('raw', mine.slice(0, mine.length - MH_RAW_KEEP).map(function (x) { return x.k; }));
       mhLast[tk] = now;
+      // 2026-12-06 用户口径：每个国家的汇率也要存进历史，扫一国就顺手取一次它的币种汇率
+      try {
+        var seenCur = {};
+        for (var qi = 0; qi < rows.length; qi++) { var cc0 = Number(rows[qi].cur) || 0; if (cc0) seenCur[cc0] = 1; }
+        for (var ck in seenCur) {
+          if (!Object.prototype.hasOwnProperty.call(seenCur, ck)) continue;
+          (function (cid) {
+            Promise.resolve(fxRateFor(cid)).then(function (rt) {
+              if (rt != null && isFinite(Number(rt))) return mhRecordFx(cid, Number(rt));
+            }).catch(function () { });
+          })(ck);
+        }
+      } catch (e) { }
       log('info', 'MH', '市场历史入库 ' + c + '：' + rows.length + ' 档 / ' + offers.length + ' 条挂单（库内该档 ' + docs[0].h.length + ' 小时）');
       return { ok: true, c: c, groups: rows.length, offers: offers.length };
     } catch (e) {
@@ -4413,6 +4427,50 @@ function buildPurchaseRows(input) {
     }
   }
   // 汇率：每币种一条 doc，小时内取最近一次、按天保留 30 天
+  // 2026-12-06 用户口径：要「每个国家 / 每种品质 / 每种货物」全量，光靠比价时带 type/quality 过滤的请求只够记一档。
+  // 这里做一个轮转全量扫描：每 MH_SWEEP_GAP 毫秒取一国、不带过滤地拉全量挂单（每国 24 档全入库到 raw + books）。
+  var MH_SWEEP_GAP = 120000;
+  var mhSweepTimer = null;
+  var mhSweepIdx = 0;
+  async function mhSweepOnce() {
+    try {
+      var cs = await xmCountries();
+      if (!cs || !cs.length) return { ok: false, code: 'E_XM_NO_COUNTRIES' };
+      var i = (Number(mhSweepIdx) || 0) % cs.length;
+      mhSweepIdx = i + 1;
+      var c = cs[i];
+      var resp = await rawFetch(API + '/market/get', {
+        method: 'POST', credentials: 'omit', cache: 'no-store',
+        headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'countryid=' + encodeURIComponent(String(c.id)) + '&limit=500'
+      });
+      var j = await resp.json();
+      var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
+      var rc = await mhRecordScan(Number(c.id), of, true);
+      log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + '（' + of.length + ' 条挂单，' + ((rc && rc.groups) || 0) + ' 档）');
+      return { ok: true, country: c.id, name: c.name, offers: of.length, groups: (rc && rc.groups) || 0 };
+    } catch (e) {
+      return { ok: false, code: 'E_MH_SWEEP_FAIL', note: String((e && e.message) || e) };
+    }
+  }
+  function mhSweepStart(gapMs) {
+    try {
+      if (mhSweepTimer) return { ok: true, already: true };
+      var gap = Number(gapMs);
+      if (!isFinite(gap) || gap < 30000) gap = MH_SWEEP_GAP;
+      var tick = function () {
+        mhSweepTimer = null;
+        mhSweepOnce().catch(function () { }).then(function () {
+          mhSweepTimer = setTimeout(tick, gap);
+        });
+      };
+      mhSweepTimer = setTimeout(tick, 5000);
+      return { ok: true, gap: gap };
+    } catch (e) { return { ok: false, note: String((e && e.message) || e) }; }
+  }
+  function mhSweepStop() {
+    try { if (mhSweepTimer) { clearTimeout(mhSweepTimer); mhSweepTimer = null; } return { ok: true }; } catch (e) { return { ok: false }; }
+  }
   async function mhRecordFx(curId, rate, force) {
     try {
       var cur = Number(curId) || 0, rt = Number(rate);
@@ -9504,7 +9562,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     vpn: { rotate: vpnRotate, list: vpnList, state: vpnState },
     energy: { potential: energyPotential, plan: energyPotential },
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
-      market: { stats: mhStats, series: mhSeries, scanOne: mhScanOne, record: mhRecordScan, fx: mhRecordFx, all: mhAll, del: mhDel, reset: mhReset },
+      market: { stats: mhStats, series: mhSeries, scanOne: mhScanOne, record: mhRecordScan, fx: mhRecordFx, all: mhAll, del: mhDel, reset: mhReset, sweepOnce: mhSweepOnce, sweepStart: mhSweepStart, sweepStop: mhSweepStop },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
