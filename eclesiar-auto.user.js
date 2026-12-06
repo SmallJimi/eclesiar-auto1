@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.11
+// @version      0.5.12
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.11';
+  var VERSION = '0.5.12';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -94,7 +94,12 @@
     '/account/items/use': 'POST',
     '/account/recoverhealth': 'POST',
     '/quests/claim-reward': 'POST',   // #126 一键流程要顺手领战役奖励；仍然只允许 POST，且要过 modules.p1 与全部闸门
-    '/account/stats/allocate': 'POST'   // #138 属性点全投耐力：仍只允许 POST，过 modules.p1 与全部闸门；amount 只来自回读
+    '/account/stats/allocate': 'POST',  // #138 属性点全投耐力：仍只允许 POST，过 modules.p1 与全部闸门；amount 只来自回读
+    '/account/promo/use': 'POST',       // 2026-12-06 兑换码：form code（真机 200 已验），仍过 modules.p1 与全部闸门
+    '/account/antibot': 'POST',         // 人工过完 hCaptcha 后由页面自己调；这里放行只为「我已过验证」能复跑
+    '/war/new': 'POST',                 // 战役开战：form region_id（站点源码已验）
+    '/war/fight': 'POST',               // 战役出手：form round_id/side/weapon_id（站点源码已验）
+    '/tutorial/step': 'POST'            // 新手教程推进：JSON {step}（站点源码已验）
   };
   // P3 写接口白名单（#57 接线）：三条都已由已交付规格给出端点与语义。
   // 默认不写：还要过 `cfg.p3.liveWrites === true` 与 `p3WriteGate()` 的日上限/暂停/停止闸门。
@@ -3208,12 +3213,17 @@ function buildPurchaseRows(input) {
   // ───── 兑换码（2026-12-06 Human 第 3 条）──────────────────────────────
   // 接口（站点原文）：POST /account/promo/use，form code=<码>；要写，所以走 apiWrite（自动补活动信号）。
   // 规则：码会失效、随时会出新码 ⇒ 绝不写进 DEFAULTS；领过的记在 localStorage，下次自动跳过。
-  var PROMO_KEY = 'ecl:v1:promo';
+  // 台账按账号分开：同一台浏览器里换号领码，不能互相顶掉（2026-12-06 真机踩到：新号显示「之前已经领过」其实是旧号的记录）
+  function promoKey() {
+    var id = (state && (state.accId || state.accountId)) || (state && state.snapshot && state.snapshot.accountId) || 'anon';
+    return 'ecl:v1:promo:' + String(id);
+  }
+  function PROMO_KEY_() { return promoKey(); }
   function promoLedger() {
-    try { var raw = localStorage.getItem(PROMO_KEY); var o = raw ? JSON.parse(raw) : {}; return (o && typeof o === 'object') ? o : {}; }
+    try { var raw = localStorage.getItem(promoKey()); var o = raw ? JSON.parse(raw) : {}; return (o && typeof o === 'object') ? o : {}; }
     catch (e) { return {}; }
   }
-  function promoSave(o) { try { localStorage.setItem(PROMO_KEY, JSON.stringify(o)); } catch (e) { } }
+  function promoSave(o) { try { localStorage.setItem(promoKey(), JSON.stringify(o)); } catch (e) { } }
   function promoParse(txt) {
     var m = String(txt || '').toUpperCase().match(/[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/g) || [];
     var out = [];
@@ -5287,7 +5297,54 @@ function buildPurchaseRows(input) {
     return { itemId: AUTO.DONATE_ITEMID, need: need, have: have, known: known, short: short, ok: known && !short, needSource: (hit && isFinite(Number(hit.required)) && Number(hit.required) > 0) ? 'server_required' : (cfgMinOk ? 'cfg_breadDonateMinBread' : 'AUTO_DONATE_REQUIRED_DEFAULT') };
   }
 
+  // 2026-12-06 用户口径：IP 被游戏拒绝时自动换节点，绝不能直连（会连累大号）。
+  // 本机 VPN 内核是 mihomo（127.0.0.1:39797，mode=global），换 GLOBAL 就是换出口。
+  var VPN_API = 'http://127.0.0.1:39797';
+  var vpnState = { at: 0, tries: 0, node: null };
+  async function vpnList() {
+    var r = await fetch(VPN_API + '/proxies', { cache: 'no-store' });
+    if (!r.ok) throw new Error('E_VPN_API_' + r.status);
+    var j = await r.json();
+    var p = (j && j.proxies) || {};
+    var g = p['GLOBAL'] || null;
+    var all = (g && g.all) || [];
+    var ok = [];
+    for (var i = 0; i < all.length; i++) {
+      var n = all[i];
+      if (/自动|自動|GLOBAL|REJECT|DIRECT|PASS|COMPATIBLE/.test(n)) continue;
+      var cur = Number((p[n] || {}).port) >= 0;
+      ok.push({ name: n, port: (p[n] || {}).port, now: n === g.now, usable: cur });
+    }
+    return { now: g ? g.now : null, nodes: ok };
+  }
+  async function vpnRotate(reason) {
+    // 5 分钟内只在真的被拒时换一次，避免抖动
+    if (Date.now() - vpnState.at < 120000) { log('info', 'VPN', '刚换过节点，先不重复换'); return { ok: false, code: 'E_VPN_COOLDOWN' }; }
+    try {
+      var l = await vpnList();
+      var pool = l.nodes.filter(function (x) { return x.usable && !x.now; });
+      if (!pool.length) return { ok: false, code: 'E_VPN_NO_POOL' };
+      var pick = pool[Math.floor(Math.random() * pool.length)];
+      var body = JSON.stringify({ name: pick.name });
+      var r2 = await fetch(VPN_API + '/proxies/GLOBAL', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: body });
+      vpnState.at = Date.now();
+      vpnState.tries++;
+      vpnState.node = pick.name;
+      log(r2.ok ? 'warn' : 'err', 'VPN', 'IP 被拒（' + (reason || '') + '）：已切到 ' + pick.name + (r2.ok ? '，刷新页面后重试' : '（切换失败 ' + r2.status + '）'));
+      return { ok: r2.ok, node: pick.name, status: r2.status };
+    } catch (e) {
+      log('warn', 'VPN', '换节点失败（本机没有 mihomo 控制口？）：' + ((e && e.message) || ''));
+      return { ok: false, code: 'E_VPN_API_DOWN', note: (e && e.message) || '' };
+    }
+  }
+
   function autoErrorCode(e) {
+    try {
+      var msg0 = String((e && (e.apiMsg || e.message)) || '');
+      if (/IP\s*is\s*blocked|IP.*blocked/i.test(msg0)) {
+        vpnRotate('游戏说 IP 被拦').catch(function () { });
+      }
+    } catch (eV) { }
     var sc = Number(e && (e.apiCode != null ? e.apiCode : e.statusCode)) || 0;
     if (sc === 406) return 'E_ANTIBOT_406';
     if (sc === 401) return 'E_TOKEN_EXPIRED_401';
@@ -8075,6 +8132,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     releaseRiskLock: releaseRiskLock,
     confirmIp: confirmIp,
     mount: mountPanel,
+    vpn: { rotate: vpnRotate, list: vpnList, state: vpnState },
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
