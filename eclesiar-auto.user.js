@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.36
+// @version      0.5.45
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.36';
+  var VERSION = '0.5.45';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -105,7 +105,11 @@
     '/account/antibot': 'POST',         // 人工过完 hCaptcha 后由页面自己调；这里放行只为「我已过验证」能复跑
     '/war/new': 'POST',                 // 战役开战：form region_id（站点源码已验）
     '/war/fight': 'POST',               // 战役出手：form round_id/side/weapon_id（站点源码已验）
-    '/tutorial/step': 'POST'            // 新手教程推进：JSON {step}（站点源码已验）
+    '/tutorial/step': 'POST',           // 新手教程推进：JSON {step}（站点源码已验）
+    '/courier/accept': 'POST',          // 快递接单：form mission_id（站点源码 gu()/hu() 已验）
+    '/courier/deliver': 'POST',         // 快递送达：form mission_id
+    '/courier/decline': 'POST',         // 快递拒单：form mission_id
+    '/courier/abandon': 'POST'          // 快递放弃：form mission_id
   };
   // P3 写接口白名单（#57 接线）：三条都已由已交付规格给出端点与语义。
   // 默认不写：还要过 `cfg.p3.liveWrites === true` 与 `p3WriteGate()` 的日上限/暂停/停止闸门。
@@ -2180,6 +2184,9 @@ function buildPurchaseRows(input) {
       /* #161 界面精简：面板只剩「开始/停止」「导出日志」两个动作，另保留多号同 IP 的人工确认条 */
       if (act === 'expLog') { downloadLogFile(); }
       else if (act === 'autoRun') { autoToggle(); }
+      else if (act === 'antibotOpen') {
+        antibotOpen().catch(function (e) { log('warn', 'AUTO', String((e && e.message) || e)); });
+      }
       else if (act === 'resumeAfterCaptcha') {
         // 人在页面过完 hCaptcha（页面自己会 POST /account/antibot），这里只负责清暂停 + 放锁 + 重开
         try {
@@ -2374,6 +2381,8 @@ function buildPurchaseRows(input) {
         var gw2 = t.getAttribute('data-gsw');
         if (gw2 === 'mine') cfg.ui.autoMine = !!t.checked;
         if (gw2 === 'courier') cfg.ui.autoCourier = !!t.checked;
+        // 2026-12-06 实测：挖金矿开工走 socket（MiningRegionUpdate/MiningResult），没有 REST 写接口
+        if (gw2 === 'mine' && t.checked) log('info', '赚金币', '挖金矿开工只能游戏里点（站点走 socket，没有 REST 写接口）；脚本这边负责算机票与矿况');
         if (t.checked) goldEnsureOrder(gw2); else goldForgetOrder(gw2);
         var gwName = (gw2 === 'mine' ? '挖金矿' : '快递任务');
         if (t.checked && AUTO.running) {
@@ -2912,13 +2921,15 @@ function buildPurchaseRows(input) {
     } catch (e) { log('warn', 'XM', '读国家表失败：' + ((e && e.message) || e)); }
     return xmCache.countries || [];
   }
+  // 票 = item 14..18（Q1..Q5）。market/get 加 type=food 会把票筛掉，所以票类一律不加 type。
+  function isTicketItem(x) { var n = Number(x); return n >= 14 && n <= 18; }
   async function xmMinOffer(countryId, itemId, q) {
     try {
       var resp = await rawFetch(API + '/market/get', {
         method: 'POST', credentials: 'omit', cache: 'no-store',
         headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
         body: 'countryid=' + encodeURIComponent(String(countryId))
-          + (Number(itemId) === 14 ? '' : '&type=food')       // 真机：type=food 不含机票（item 14），必须在全量列表里过滤
+          + (isTicketItem(itemId) ? '' : '&type=food')        // 真机：type=food 不含机票（14..18），票类一律不加 type，客户端过滤
           + (q == null ? '' : '&quality=' + encodeURIComponent(String(q)))
           + '&limit=200'
       });
@@ -3526,15 +3537,221 @@ function buildPurchaseRows(input) {
     return out;
   }
   async function minePlan() {
-    var cid = null;
+    var out = { shift: mineShiftChoice() || 'auto', mining: null, mineSkills: null, trip: null, countryId: null, note: '' };
+    // 真机形状（/account/getuser）：mining { active, next_region:{id,name}, total_mined_gold }
     try {
+      var gu = await apiGetUser();
+      var mg = (gu && gu.mining) || null;
+      if (mg) {
+        out.mining = {
+          active: mg.active || null,
+          nextRegion: mg.next_region || null,
+          totalGold: Number(mg.total_mined_gold != null ? mg.total_mined_gold : 0) || 0
+        };
+      }
+    } catch (e) { out.miningErr = String((e && e.message) || e); }
+    // 技能接口（升班次/双班）——当前账号返回 {code:200,description:"OK"} 无 data，属「未解锁」而非失败
+    try {
+      var sk = await apiRead('/account/mine/skills/mining');
+      var skList = (sk && Array.isArray(sk.data)) ? sk.data : (Array.isArray(sk) ? sk : []);
+      out.mineSkills = skList.length ? skList.map(function (x) {
+        return { id: x.id, name: x.name, cd: x.cd_remaining, active: x.is_active, until: x.active_until, flag: x.active_flag };
+      }) : { empty: true };
+    } catch (e) { out.mineSkills = { err: String((e && e.message) || e) }; }
+    // 机票成本：矿场在别的国家时要飞 —— 目标国先按「当前国」算，矿区名只作展示
+    try {
+      var cid = null;
       var raw = String((cfg.p1 && cfg.p1.bread && cfg.p1.bread.mineCountry) || '').trim();
       if (raw) { var rc = resolveCountry(raw); if (rc && rc.ok) cid = rc.id; }
       if (!cid) cid = locInfo().countryId;
-    } catch (e) { }
-    var cost = cid ? await tripCostTo(cid) : { ok: false, code: 'E_TRIP_NO_TARGET' };
-    var shift = mineShiftChoice();
-    return { countryId: cid, shift: shift || 'auto', trip: cost, note: '矿场产出接口：/account/mine/builds（升矿车）、/account/mine/skills/*（技能）；班次收益待解锁后接' };
+      out.countryId = cid;
+      if (cid) out.trip = await tripCostTo(cid);
+    } catch (e) { out.trip = { ok: false, code: 'E_TRIP_FAIL', note: String((e && e.message) || e) }; }
+    // 2026-12-06 实测：站点里「Enter the mine for Nh」不是 REST，而是 socket 消息（MiningRegionUpdate / MiningResult），
+    // 客户端拿不到可写入的班次接口 ⇒ 挖金矿只能「算给你看」，开工必须人在游戏里点。
+    var hereName = locInfo().regionName || locInfo().region || '';
+    var mineReg = (out.mining && out.mining.nextRegion && out.mining.nextRegion.name) || '';
+    out.note = '开工只能游戏里点（站点走 socket，没有 REST 写接口）'
+      + (mineReg ? '；矿场在 ' + mineReg + (hereName ? '，你现在在 ' + hereName : '') : '')
+      + '；下面的机票成本按「当前所在国」算'
+    state.goldMine = out;
+    return out;
+  }
+  // 快递写动作（真机：POST form mission_id）
+  async function courierAccept(missionId) {
+    var id = Number(missionId);
+    if (!id) return { ok: false, code: 'E_COURIER_NO_ID' };
+    try {
+      var r = await apiWrite('/courier/accept', { method: 'POST', form: { mission_id: String(id) } });
+      var ac = (r && r.data && r.data.acceptance) || null;
+      var atk = (ac && ac.tickets) || null;
+      if (atk && Number(atk.amount || 0) > 0) {
+        log('info', '赚金币', '快递接单 #' + id + '：接单即送 Q' + (atk.quality || '?') + ' 机票 ×' + atk.amount + '（服务端 ' + (r && r.code) + '）');
+        try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
+      } else {
+        log('info', '赚金币', '快递接单 #' + id + '：服务端 ' + (r && r.code));
+      }
+      return r || { ok: false };
+    } catch (e) { return { ok: false, code: 'E_COURIER_ACCEPT_FAIL', note: String((e && e.message) || e) }; }
+  }
+  async function courierDeliver(missionId) {
+    var id = Number(missionId);
+    if (!id) return { ok: false, code: 'E_COURIER_NO_ID' };
+    try {
+      var r = await apiWrite('/courier/deliver', { method: 'POST', form: { mission_id: String(id) } });
+      var dv = (r && r.data && r.data.delivery) || null;
+      if (dv) {
+        var gotG = Number(dv.payment != null ? dv.payment : 0) || 0;
+        var gotX = Number(dv.exp || 0) || 0;
+        var bal = Number(dv.gold || 0) || 0;
+        var tkn = (dv.tickets && Number(dv.tickets.amount || 0)) || 0;
+        state.courierLast = { at: Date.now(), id: id, gold: gotG, balance: bal, exp: gotX, ticketQ: (dv.tickets && dv.tickets.quality) || null, ticketN: tkn };
+        log('info', '赚金币', '快递送达 #' + id + '：到手 ' + fmtNum(gotG) + ' G（余额 ' + fmtNum(bal) + ' G）· +' + gotX + ' 经验'
+          + (tkn ? ' · 送 Q' + (dv.tickets.quality || '?') + ' 机票 ×' + tkn : '') + '（服务端 ' + (r && r.code) + '）');
+      } else {
+        log('info', '赚金币', '快递送达 #' + id + '：服务端 ' + (r && r.code));
+      }
+      return r || { ok: false };
+    } catch (e) { return { ok: false, code: 'E_COURIER_DELIVER_FAIL', note: String((e && e.message) || e) }; }
+  }
+  // 一整单：接单 → 飞交货地 → 交货。真机实测 #41980 到手 1.159 G + 2 经验 + Q5 机票 ×1
+  async function courierDoOne(missionId) {
+    var id = Number(missionId);
+    var out = { ok: false, id: id, steps: [] };
+    if (!id) { out.code = 'E_COURIER_NO_ID'; return out; }
+    // 先拿一次 mission 详情（offered 态就能读到 origin/destination，不必先接单）
+    var mi = null;
+    try { mi = await apiRead('/courier/mission'); } catch (e) { }
+    var md = (mi && (mi.data || mi)) || {};
+    var mm = md.mission || {};
+    var originId0 = Number((mm.origin && mm.origin.country_id) || 0) || null;
+    var originRegion = Number((mm.origin && mm.origin.region_id) || 0) || null;
+    var hereId0 = (locInfo() || {}).countryId || null;
+    if (originId0 && originRegion && hereId0 !== originId0) {
+      try {
+        var tv0 = await travelTo(originRegion, 0);
+        out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null });
+        if (!tv0 || !tv0.ok) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = (tv0 && tv0.code) || ''; return out; }
+        await new Promise(function (res) { setTimeout(res, 1500); });
+      } catch (e) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = String((e && e.message) || e); return out; }
+    }
+    var r1 = await courierAccept(id);
+    out.steps.push({ step: 'accept', code: (r1 && r1.code) || null });
+    var m = (r1 && r1.data && r1.data.mission) || null;
+    if (!m) { out.code = 'E_COURIER_ACCEPT_FAIL'; out.note = String((r1 && (r1.description || r1.note)) || ''); return out; }
+    var destId = Number((m.destination && m.destination.country_id) || 0) || originId0;
+    var destRegion = Number((m.destination && m.destination.region_id) || 0) || null;
+    if (!destId) { out.code = 'E_COURIER_NO_DEST'; return out; }
+    var hereId = (locInfo() || {}).countryId || null;
+    if (hereId !== destId || !destRegion) {
+      try { var tp = await travelPlanTo(destId); if (tp && tp.ok && tp.region) destRegion = destRegion || Number(tp.region.id); } catch (e) { }
+    }
+    if (destRegion) {
+      try {
+        var tv = await travelTo(destRegion, 0);
+        out.steps.push({ step: 'travel', region: destRegion, code: (tv && tv.code) || null, ticket: (tv && tv.ticket) });
+        if (!tv || !tv.ok) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = (tv && tv.code) || ''; return out; }
+        await new Promise(function (res) { setTimeout(res, 1500); });
+      } catch (e) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = String((e && e.message) || e); return out; }
+    }
+    var r3 = await courierDeliver(id);
+    var dv = (r3 && r3.data && r3.data.delivery) || null;
+    out.steps.push({ step: 'deliver', code: (r3 && r3.code) || null });
+    if (dv) {
+      out.ok = true;
+      out.gold = Number(dv.payment != null ? dv.payment : 0) || 0;     // 到手金额
+      out.balance = Number(dv.gold || 0) || 0;                          // 交货后的钱包余额
+      out.exp = Number(dv.exp || 0) || 0;
+      out.ticket = dv.tickets || null;
+      out.code = 'E_COURIER_DONE';
+      log('info', '赚金币', '这一单做完了 #' + id + '：到手 ' + fmtNum(out.gold) + ' G（钱包余额 ' + fmtNum(out.balance) + ' G）· +' + out.exp + ' 经验'
+        + (out.ticket && out.ticket.amount ? ' · Q' + (out.ticket.quality || '?') + ' 机票 ×' + out.ticket.amount : ''));
+      try { state.snapshot = null; } catch (e) { }
+    } else {
+      out.code = 'E_COURIER_DELIVER_FAIL';
+      out.note = (r3 && r3.description) || '';
+    }
+    state.courierDo = out;
+    return out;
+  }
+  async function courierAbandon(missionId) {
+    var id = Number(missionId);
+    if (!id) return { ok: false, code: 'E_COURIER_NO_ID' };
+    try {
+      var r = await apiWrite('/courier/abandon', { method: 'POST', form: { mission_id: String(id) } });
+      log('info', '赚金币', '快递放弃 #' + id + '：服务端 ' + (r && r.code));
+      return r || { ok: false };
+    } catch (e) { return { ok: false, code: 'E_COURIER_ABANDON_FAIL', note: String((e && e.message) || e) }; }
+  }
+  // 2026-12-06 406 实测：服务端要 POST /account/antibot（form captcha=<hCaptcha token>），页面自己不会去调。
+  // 面板里嵌一个 hCaptcha：人勾一下 → 把 token 提上去 → 清暂停并续跑。
+  var hcLoadP = null;
+  function hcLoad() {
+    if (window.hcaptcha) return Promise.resolve(true);
+    if (hcLoadP) return hcLoadP;
+    hcLoadP = new Promise(function (res) {
+      try {
+        var sc = document.createElement('script');
+        sc.src = 'https://js.hcaptcha.com/1/api.js?render=explicit&hl=zh';
+        sc.async = true; sc.defer = true;
+        sc.onload = function () { setTimeout(function () { res(!!window.hcaptcha); }, 300); };
+        sc.onerror = function () { res(false); };
+        document.head.appendChild(sc);
+        setTimeout(function () { res(!!window.hcaptcha); }, 9000);
+      } catch (e) { res(false); }
+    });
+    return hcLoadP;
+  }
+  async function antibotPost(token) {
+    try {
+      var r = await apiWrite('/account/antibot', { method: 'POST', form: { captcha: String(token || '') }, confirmUnlock: true });
+      var code = Number((r && (r.code != null ? r.code : (r.data && r.data.code))) || 0);
+      log('info', 'AUTO', '验证码已提交：服务端 ' + (code || '未知'));
+      if (code === 200) {
+        state.paused = false; state.pauseReason = ''; state.antibotNeeded = false;
+        try { releaseRiskLock(); } catch (e) { }
+        log('info', 'AUTO', '406 已解除，可以继续写');
+        scheduleRender();
+      } else {
+        log('warn', 'AUTO', '验证码没通过（服务端 ' + (code || '?') + '），再勾一次试试');
+      }
+      return r;
+    } catch (e) { log('warn', 'AUTO', '提交验证码失败：' + String((e && e.message) || e)); return { ok: false }; }
+  }
+  async function antibotOpen() {
+    try {
+      var ok = await hcLoad();
+      if (!ok) {
+        log('warn', 'AUTO', 'hCaptcha 没加载出来（网络/代理拦了 js.hcaptcha.com），改用游戏页面里点一次动作触发');
+        return { ok: false, code: 'E_HC_LOAD' };
+      }
+      var host = el.root.querySelector('#ecl-antibot');
+      if (!host) {
+        try {
+          host = document.createElement('div');
+          host.id = 'ecl-antibot';
+          host.style.cssText = 'margin:6px 0 2px';
+          var anc = el.root.querySelector('.ecl-acts');
+          if (anc && anc.parentNode) anc.parentNode.insertBefore(host, anc);
+          else el.root.appendChild(host);
+          log('info', 'AUTO', '面板里没有验证码位（当前不是 406 状态），已在底部临时开一个');
+        } catch (e) { return { ok: false, code: 'E_HC_NO_HOST' }; }
+      }
+      try {
+        if (host.offsetParent === null || host.getBoundingClientRect().height < 8) {
+          host.style.cssText = 'margin:6px 0 6px;min-height:78px;min-width:300px;background:#12151a;border:1px solid #2b3038;border-radius:8px;padding:6px';
+          if (host.parentNode !== el.root) el.root.appendChild(host);
+        }
+      } catch (e) { }
+      var sk = String(state.antibotSitekey || 'e56ce40e-3cde-417e-9f5c-1bde4cf25d1e');
+      try { host.innerHTML = ''; } catch (e) { }
+      window.hcaptcha.render(host, {
+        sitekey: sk, theme: 'dark', size: 'normal',
+        callback: function (tok) { antibotPost(tok); }
+      });
+      log('info', 'AUTO', '验证码已嵌进面板：勾选通过后会自动解除 406');
+      return { ok: true, code: 'E_HC_RENDER', sitekey: sk };
+    } catch (e) { return { ok: false, code: 'E_HC_FAIL', note: String((e && e.message) || e) }; }
   }
   // 快递：/courier/status（今日次数/等级门槛）+ /courier/mission（当前任务清单）
   async function courierScan() {
@@ -3561,23 +3778,35 @@ function buildPurchaseRows(input) {
         var itemId = Number((m.item && m.item.id) || 0) || null;
         var itemQ = Number((m.item && m.item.quality) || 0) || null;
         var qty = Number(m.quantity || 0) || null;
-        var ourTrip = 0, tripErr = null;
+        var ourTrip = 0, tripErr = null, tripToOrigin = null, tripToDest = null;
         if (originId && hereId && originId !== hereId) {
-          try { var tc = await tripCostTo(originId); if (tc && tc.ok) { ourTrip = Number(tc.totalGold || 0); } else { tripErr = (tc && tc.code) || 'E_TRIP'; } } catch (e) { tripErr = 'ERR'; }
+          try { var tc = await tripCostTo(originId); if (tc && tc.ok) { tripToOrigin = Number(tc.totalGold || 0); } else { tripErr = (tc && tc.code) || 'E_TRIP'; } } catch (e) { tripErr = 'ERR'; }
         }
-        // 服务端 estimate.profit_gold 已扣「货钱 + 自带 Q3 机票」（用户口径：奖励含机票），我方再扣一次飞到出发国的机票钱
-        var net = profitGold - ourTrip;
+        // 接了单还要再飞交货国；两段都算进成本（第二段从出发国起飞，这里用「从当前位置到交货国」作上界）
+        if (destId) {
+          try { var td = await tripCostTo(destId); if (td && td.ok) { tripToDest = Number(td.totalGold || 0); } } catch (e) { }
+        }
+        // 接单会送一张同档机票（acceptance.tickets），交货那段不用自己买；
+        // 只有「先飞到出发国」这一段要自己掏钱；没送票（tkq 为空）时才把交货段也算进来
+        var extraDest = (tkq ? 0 : Number(tripToDest || 0));
+        ourTrip = (Number(tripToOrigin || 0) + extraDest);
+        // 2026-12-06 真机二次校准：到手只有 payment（钱包增量 = payment，实测 0.446 与 0.380 两单都对得上）；
+        // cargo 是 guild 出货的估值，不进退款也不进我们的账；所以净值 = 报酬 − 我方飞过去的机票
+        var net = pay - ourTrip;
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
-          ourTripGold: ourTrip, tripErr: tripErr, originId: originId, originName: (m.origin && m.origin.name) || '',
+          ourTripGold: ourTrip, tripErr: tripErr, ticketGranted: tkq || null, originId: originId, originName: (m.origin && m.origin.name) || '',
           destId: destId, destName: (m.destination && m.destination.name) || '',
           itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: net > 0.05 });
       }
       var stD = (st && (st.data || st)) || {};
-      var today = Number(stD.deliveries_today != null ? stD.deliveries_today : (stD.done || 0)) || 0;
-      var limit = Number(stD.deliveries_limit != null ? stD.deliveries_limit : (stD.total || cfg.p1.bread.courierMax || 20)) || 20;
+      var lim = (d && d.limits) || {};
+      var today = Number(lim.delivered_today != null ? lim.delivered_today : (stD.deliveries_today != null ? stD.deliveries_today : 0)) || 0;
+      var limit = Number(lim.per_day != null ? lim.per_day : (stD.deliveries_limit != null ? stD.deliveries_limit : (cfg.p1.bread.courierMax || 20))) || 20;
+      var declinesLeft = (lim.declines_left != null) ? Number(lim.declines_left) : null;
+      var stateName = String((d && d.state) || '') || null;
       var worthCount = rows.filter(function (r) { return r.worth === true; }).length;
-      state.courier = { ok: true, at: Date.now(), today: today, limit: limit, rows: rows, worthCount: worthCount };
-      return { ok: true, code: 'E_COURIER_OK', today: today, limit: limit, rows: rows };
+      state.courier = { ok: true, at: Date.now(), today: today, limit: limit, declinesLeft: declinesLeft, state: stateName, rows: rows, worthCount: worthCount };
+      return { ok: true, code: 'E_COURIER_OK', today: today, limit: limit, declinesLeft: declinesLeft, state: stateName, rows: rows };
     } catch (e) {
       state.courier = { at: Date.now(), err: String(e && e.message || e) };
       return { ok: false, code: 'E_COURIER_FAIL', note: String(e && e.message || e) };
@@ -3594,7 +3823,7 @@ function buildPurchaseRows(input) {
     for (var i = 0; i < ladder.length && i < 4; i++) {
       var q = Number(ladder[i]) || 3;
       try {
-        var cmp = await xmCompare(16, q, n, true);
+        var cmp = await xmCompare(13 + (Number(q) || 3), q, n, true);   // 票 item = 13+q（Q1=14 … Q5=18）
         var best = (cmp && (cmp.bestDeep || cmp.best)) || null;
         if (!best) { tried.push('Q' + q + ' 无挂单'); continue; }
         return { ok: true, need: n, q: q, countryId: best.id, country: best.name, unitGold: best.unitGold, unitLocal: best.unitLocal, curName: best.curName, supply: best.supply, totalGold: best.unitGold * n, enough: Number(best.supply) >= n };
@@ -3618,7 +3847,24 @@ function buildPurchaseRows(input) {
     log('info', '赚金币', '矿场：' + (p.countryId ? ('目标国 ' + p.countryId + '，机票成本 ' + (p.trip && p.trip.ok ? fmtNum(p.trip.totalGold) + ' G' : '未知')) : '没有目标国')
       + '；快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单') : ('读不到（' + c.code + '）'))
       + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
-    return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk };
+    // 快递开关开着 + 今日没到上限 → 真做一单（接单 → 飞交货地 → 交货）
+    var didOne = null;
+    if ((cfg.ui && cfg.ui.autoCourier === true) && c.ok && needTrips > 0) {
+      var bestC = null;
+      (c.rows || []).forEach(function (r) { if (r.worth === true && (bestC == null || r.net > bestC.net)) bestC = r; });
+      var cLimit = Number((c && c.limit) || 20) || 20;
+      var cToday = Number((c && c.today) || 0) || 0;
+      if (bestC && cToday < cLimit) {
+        try { didOne = await courierDoOne(bestC.id); } catch (e) { didOne = { ok: false, code: 'E_COURIER_DO_ERR', note: String((e && e.message) || e) }; }
+        log(didOne && didOne.ok ? 'info' : 'warn', '赚金币', '快递 #' + bestC.id + (didOne && didOne.ok
+          ? (' 做完了：到手 ' + fmtNum(didOne.gold) + ' G')
+          : (' 没做成（' + ((didOne && didOne.code) || '?') + '）')));
+        if (didOne && didOne.ok) { try { await courierScan(); } catch (e) { } }
+      } else {
+        log('info', '赚金币', '快递：今天已经 ' + cToday + '/' + cLimit + ' 单，本轮不接');
+      }
+    }
+    return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk, didOne: didOne };
   }
   function goldHtml() {
     if (!goldModeOn()) return '';
@@ -5963,7 +6209,9 @@ function buildPurchaseRows(input) {
     } else if (state.paused) {
       ipHtml += '<div class="ecl-alert">⚠ 已暂停：' + esc(state.pauseReason) + '</div>';
       if (/406|hcaptcha|验证码|反爬/i.test(String(state.pauseReason || ''))) {
-        ipHtml += '<div class="ecl-row" style="justify-content:flex-end"><button data-act="resumeAfterCaptcha" class="ecl-btn">我已过验证 · 继续</button></div>';
+        state.antibotNeeded = true;
+        ipHtml += '<div class="ecl-row" style="justify-content:flex-end;gap:6px"><button data-act="antibotOpen" class="ecl-btn">过验证（勾一下）</button><button data-act="resumeAfterCaptcha" class="ecl-btn">我已过验证 · 继续</button></div>';
+        ipHtml += '<div id="ecl-antibot" style="margin:6px 0 2px"></div>';
       }
     }
     ipBox.innerHTML = ipHtml;
@@ -9615,7 +9863,8 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
-    mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, promoAuto: promoAutoOnce },
+    mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne },
+      antibot: { open: antibotOpen, post: antibotPost },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
