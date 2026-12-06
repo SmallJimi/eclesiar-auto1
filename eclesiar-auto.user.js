@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.14
+// @version      0.5.15
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.14';
+  var VERSION = '0.5.15';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -4190,6 +4190,28 @@ function buildPurchaseRows(input) {
     } else {
       log('warn', 'RESTOCK', '全网比价没成（' + ((cmp && cmp.code) || '?') + '）：只在本国买');
     }
+    // 2026-12-06：needs 按「每练一次花多少钱」排序，钱不够时先买性价比高的
+    // 吃面包 Qq：一口 = 10q 体力 = q 次训练 ⇒ 每次成本 = 单价 / q；捐 Q1：5 个/次 ⇒ 5 × 单价
+    try {
+      var qs2 = [];
+      for (var nj = 0; nj < (plan.needs || []).length; nj++) {
+        var nd = plan.needs[nj];
+        var px2 = Number(nd.price);
+        var perTrain = null;
+        if (isFinite(px2) && px2 > 0) {
+          if (Number(nd.itemId) === 2) perTrain = px2 * 5;
+          else { var qq = Number(nd.q); perTrain = (qq >= 1 && qq <= 5) ? (px2 / qq) : px2; }
+        }
+        qs2.push({ n: nd, perTrain: perTrain });
+      }
+      qs2.sort(function (a, b) { var av = a.perTrain == null ? 1e9 : a.perTrain, bv = b.perTrain == null ? 1e9 : b.perTrain; return av - bv; });
+      plan.needs = qs2.map(function (x) { return x.n; });
+      if (qs2.length) {
+        var parts = [];
+        for (var nk = 0; nk < qs2.length; nk++) parts.push(qs2[nk].n.label + "（每练 " + (qs2[nk].perTrain == null ? "?" : fmtNum(qs2[nk].perTrain)) + " 当地币）");
+        log("info", "SUPPLY", "花钱优先级（每练一次成本，小的先买）：" + parts.join(" → "));
+      }
+    } catch (e) { }
     var r = await autoSupplyBuy(why || (AUTO.flew ? '到岸补货' : '自动补货'));
     return r || { ok: false, code: 'E_RESTOCK_NO_RESULT' };
   }
@@ -5963,6 +5985,13 @@ function buildPurchaseRows(input) {
   async function trainWrite(form) {
     var pc = (cfg && cfg.p1) || {};
     var donate = !!(form && form.donation_item_id);
+    // 2026-12-06：只有真在训练页（或页面上有训练按钮）才点按钮；在别处它必然失败，
+    // 打 E_UI_NO_REQUEST 会让人误以为“没体力了”。其余页面静默走接口直调。
+    if (!donate && pc.uiTrain === true) {
+      var onTrainPage = /\/training/i.test(String((window.location && window.location.pathname) || ''));
+      var btnNow = document.querySelector('button.training-session-submit');
+      if (!btnNow && !onTrainPage) return await apiWrite('/account/train', { method: 'POST', form: form || {} });
+    }
     if (pc.uiTrain === true && !donate) {
       var r0 = await uiTrainClick();
       if (r0.ok) {
