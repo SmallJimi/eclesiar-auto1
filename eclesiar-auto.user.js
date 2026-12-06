@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.34
+// @version      0.5.36
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.34';
+  var VERSION = '0.5.36';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -4430,15 +4430,58 @@ function buildPurchaseRows(input) {
   // 2026-12-06 用户口径：要「每个国家 / 每种品质 / 每种货物」全量，光靠比价时带 type/quality 过滤的请求只够记一档。
   // 这里做一个轮转全量扫描：每 MH_SWEEP_GAP 毫秒取一国、不带过滤地拉全量挂单（每国 24 档全入库到 raw + books）。
   var MH_SWEEP_GAP = 120000;
+  var MH_SWEEP_FRESH_MS = 45 * 60 * 1000;      // 45 分钟内扫过的国家不重复扫（够撑起小时线，又不做无用请求）
   var mhSweepTimer = null;
-  var mhSweepIdx = 0;
-  async function mhSweepOnce() {
+  function mhSweepStateKey() {
+    var id = (state && (state.accId || state.accountId)) || (state.snapshot && (state.snapshot.accountId || state.snapshot.id)) || null;
+    if (!id) { try { var a0 = JSON.parse(sessionStorage.getItem('eclesiar_auth') || '{}'); id = a0.id || a0.accountId || null; } catch (e) { } }
+    return 'ecl:v1:mhsweep:' + String(id || 'anon');
+  }
+  function mhSweepStateRead() { try { return JSON.parse(localStorage.getItem(mhSweepStateKey()) || '{}') || {}; } catch (e) { return {}; } }
+  function mhSweepStateWrite(o) { try { localStorage.setItem(mhSweepStateKey(), JSON.stringify(o || {})); } catch (e) { } }
+  // 每国「最新一次入库时间」+「已覆盖多少档」：用来挑下一个该扫的国家
+  async function mhCountryFresh() {
+    var docs = [];
+    try { docs = await mhAll('books'); } catch (e) { docs = []; }
+    var last = {}, cnt = {};
+    for (var i = 0; i < docs.length; i++) {
+      var d0 = docs[i];
+      if (!d0 || d0.c == null) continue;
+      var c0 = Number(d0.c), t0 = (d0.last && Number(d0.last.t)) || 0;
+      if (!last[c0] || t0 > last[c0]) last[c0] = t0;
+      cnt[c0] = (cnt[c0] || 0) + 1;
+    }
+    return { last: last, count: cnt };
+  }
+  // 挑选顺序：① 档数不足 20 的（还没全量扫过）先补 → ② 其中/其余里最久没扫的
+  //    排除伪国家（xmCountries 里有 id=10000 的 World）与「扫过但 0 条挂单」的国家（12 小时冷却）
+  async function mhSweepPick() {
+    var cs = await xmCountries();
+    if (!cs || !cs.length) return null;
+    var fr = await mhCountryFresh();
+    var stt = mhSweepStateRead();
+    var skip = (stt && stt.skip) || {};
+    var now = Date.now();
+    var best = null;
+    for (var i = 0; i < cs.length; i++) {
+      var c = cs[i], id = Number(c.id);
+      if (!id || id >= 1000) continue;
+      var sk = Number(skip[id] || 0);
+      if (sk && (now - sk) < 12 * 3600 * 1000) continue;
+      var t = Number(fr.last[id] || 0), n = Number(fr.count[id] || 0);
+      var miss = n < 20;
+      var rank = (miss ? 0 : 1) * 1e15 + t;
+      if (best == null || rank < best.rank) best = { rank: rank, id: id, name: String(c.name || '') || String(id), t: t, n: n, miss: miss };
+    }
+    return best;
+  }
+  async function mhSweepOnce(force) {
     try {
-      var cs = await xmCountries();
-      if (!cs || !cs.length) return { ok: false, code: 'E_XM_NO_COUNTRIES' };
-      var i = (Number(mhSweepIdx) || 0) % cs.length;
-      mhSweepIdx = i + 1;
-      var c = cs[i];
+      var pk = await mhSweepPick();
+      if (!pk) return { ok: false, code: 'E_MH_SWEEP_NO_PICK' };
+      var agoMs = pk.t ? (Date.now() - pk.t) : Infinity;
+      if (!force && agoMs < MH_SWEEP_FRESH_MS) return { ok: false, code: 'E_MH_SWEEP_FRESH', country: pk.id, agoMin: Math.round(agoMs / 60000), docs: pk.n };
+      var c = { id: pk.id, name: pk.name };
       var resp = await rawFetch(API + '/market/get', {
         method: 'POST', credentials: 'omit', cache: 'no-store',
         headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -4446,9 +4489,15 @@ function buildPurchaseRows(input) {
       });
       var j = await resp.json();
       var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
+      if (!of.length) {
+        try { var stz = mhSweepStateRead(); stz.skip = stz.skip || {}; stz.skip[c.id] = Date.now(); mhSweepStateWrite(stz); } catch (e) { }
+        log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + ' 没有挂单，12 小时内不再重复扫');
+        return { ok: false, code: 'E_MH_SWEEP_EMPTY', country: c.id, name: c.name };
+      }
       var rc = await mhRecordScan(Number(c.id), of, true);
-      log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + '（' + of.length + ' 条挂单，' + ((rc && rc.groups) || 0) + ' 档）');
-      return { ok: true, country: c.id, name: c.name, offers: of.length, groups: (rc && rc.groups) || 0 };
+      log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + '（' + of.length + ' 条挂单，' + ((rc && rc.groups) || 0) + ' 档' + (pk.t ? ('，上次 ' + Math.round(agoMs / 60000) + ' 分钟前') : '，首次') + '）');
+      try { var st0 = mhSweepStateRead(); st0.lastCountry = c.id; st0.lastT = Date.now(); st0.n = (Number(st0.n) || 0) + 1; mhSweepStateWrite(st0); } catch (e) { }
+      return { ok: true, country: c.id, name: c.name, offers: of.length, groups: (rc && rc.groups) || 0, wasMissing: pk.miss, agoMin: isFinite(agoMs) ? Math.round(agoMs / 60000) : null };
     } catch (e) {
       return { ok: false, code: 'E_MH_SWEEP_FAIL', note: String((e && e.message) || e) };
     }
@@ -4464,7 +4513,7 @@ function buildPurchaseRows(input) {
           mhSweepTimer = setTimeout(tick, gap);
         });
       };
-      mhSweepTimer = setTimeout(tick, 5000);
+      mhSweepTimer = setTimeout(tick, 8000);
       return { ok: true, gap: gap };
     } catch (e) { return { ok: false, note: String((e && e.message) || e) }; }
   }
@@ -9562,7 +9611,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     vpn: { rotate: vpnRotate, list: vpnList, state: vpnState },
     energy: { potential: energyPotential, plan: energyPotential },
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
-      market: { stats: mhStats, series: mhSeries, scanOne: mhScanOne, record: mhRecordScan, fx: mhRecordFx, all: mhAll, del: mhDel, reset: mhReset, sweepOnce: mhSweepOnce, sweepStart: mhSweepStart, sweepStop: mhSweepStop },
+      market: { stats: mhStats, series: mhSeries, scanOne: mhScanOne, record: mhRecordScan, fx: mhRecordFx, all: mhAll, del: mhDel, reset: mhReset, sweepOnce: mhSweepOnce, sweepStart: mhSweepStart, sweepStop: mhSweepStop, sweepPick: mhSweepPick, sweepState: mhSweepStateRead, countryFresh: mhCountryFresh },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
