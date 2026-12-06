@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.25
+// @version      0.5.26
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.25';
+  var VERSION = '0.5.26';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2420,10 +2420,8 @@ function buildPurchaseRows(input) {
         try { cfg.p1.bread.courierMax = Math.min(20, Math.floor(cm)); } catch (e) { }
         saveCfg(); render(); return;
       }
-      if (k === 'ticketBulk') {
-        try { cfg.p1.bread.ticketBulk = !!t.checked; } catch (e) { }
-        saveCfg(); render(); return;
-      }
+      // 2026-12-06 Human：机票「一次买齐」没有实际功能（只做显示），整条去掉
+
       if (k === 'promo') {
         cfg.p1.bread.promo = promoParse(String(t.value || '')).join(',');
         saveCfg();
@@ -2809,7 +2807,6 @@ function buildPurchaseRows(input) {
     { k: 'mode', t: 'enum', label: '模式', s: 1, opts: ['练级模式', '赚金币模式'], labs: { '练级模式': '练级模式（训练升级）', '赚金币模式': '赚金币模式（挖金矿 + 快递）' }, hint: '两个模式二选一：练级模式练体力升级；赚金币模式赚钱（挖金矿 1h/2h、快递任务，都按机票成本算是否值得）。切换后主面板只显示对应内容' },
     { k: 'mineShift', t: 'enum', label: '挖金矿', s: 1, opts: ['自动择优', '1 小时', '2 小时'], labs: { '自动择优': '自动择优（按每金币/每体力算）', '1 小时': '只做 1 小时', '2 小时': '只做 2 小时' }, hint: '按「每小时净收益 ÷ 机票+能量成本」择优：1 小时班次多、准备成本摊薄；2 小时单次产量高、占位久。矿场在别国时机票计入成本' },
     { k: 'courierMax', t: 'text', label: '快递上限/天（最多 20）', s: 1, hint: '每天最多接几单，默认 20（服务端上限 20）：单子奖励含 Q3 机票，但机票要一次性多买才省，所以脚本会先算「要飞几趟、一共要几张票」，再去最便宜的票源一次性买齐' },
-    { k: 'ticketBulk', t: 'bool', label: '机票一次买齐', s: 1, hint: '开＝把本轮要用的机票一次买够（1-2 个地方买齐，避免每单飞一次买一次）；关＝每单现买' },
     { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量；到点自动排 20 分钟后续跑）' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
@@ -3617,7 +3614,7 @@ function buildPurchaseRows(input) {
         rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (r.id != null ? r.id : i) + ' ' + (r.originName || '?') + ' → ' + (r.destName || '?') + ' · 报酬 ' + fmtNum(r.pay) + ' G（含 Q' + (r.tkq || '?') + ' 票）· 货钱 ' + fmtNum(r.cargoGold) + ' G · 服务端净值 ' + (r.profitGold >= 0 ? '+' : '') + fmtNum(r.profitGold) + ' G' + (r.ourTripGold > 0 ? (' · 我方飞过去 ' + fmtNum(r.ourTripGold) + ' G') : ' · 就在当前国') + ' · 我方净值 ' + (r.net >= 0 ? '+' : '') + fmtNum(r.net) + ' G' + (r.worth ? '（值得）' : '（不划算）')) + '</span></div>');
       }
     }
-    rows.push('<div class="ecl-row"><span class="k">机票</span><span class="v ecl-sub">' + esc((cfg.p1.bread.ticketBulk !== false ? '一次买齐（' : '每单现买（') + '本轮按值得做的单数算票）') + '</span></div>');
+    // 2026-12-06 Human：这一行随「机票一次买齐」一起去掉（那个开关没有实际功能）
     // 2026-12-06 用户口径：导购先不开放出去，面板只留「待开发」三个字；价格历史照旧在本地累积
     rows.push('<div class="ecl-row"><span class="k">导购</span><span class="v ecl-sub">待开发</span></div>');
     rows.push('<div class="ecl-row"><span class="actrow">'
@@ -5423,7 +5420,7 @@ function buildPurchaseRows(input) {
       box.innerHTML = '<div class="ecl-viewrow">'
         + '<button data-act="viewLevel" class="ecl-btn ecl-modebtn' + (goldModeOn() ? '' : ' primary') + '">练级模式</button>'
         + '<button data-act="viewGold" class="ecl-btn ecl-modebtn' + (goldModeOn() ? ' primary' : '') + '">赚金币模式</button>'
-        + '<div class="ecl-sub" style="flex-basis:100%;margin-top:2px">两个模式二选一：练级模式在练级，赚金币模式算挖矿/快递，同一时间只跑一个</div>'
+        + '<div class="ecl-sub" style="flex-basis:100%;margin-top:2px">两个模式二选一，开关互斥</div>'
         + '</div>';
     } else {
       box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">← 返回</button>'
@@ -5443,7 +5440,6 @@ function buildPurchaseRows(input) {
     var tm = ticketMode();
     var tlo = Number(cfg.p1 && cfg.p1.ticketQMin) || 5;
     var thi = Number(cfg.p1 && cfg.p1.ticketQMax) || 3;
-    var bulk = !!(cfg.p1 && cfg.p1.bread && cfg.p1.bread.ticketBulk === true);
     function sw(on, key, tip) {
       return '<label class="ecl-sw" title="' + esc(tip || '开＝自动做；关＝只算不写') + '"><input type="checkbox" data-gsw="' + key + '"' + (on ? ' checked' : '') + '><span></span></label>';
     }
@@ -5483,8 +5479,7 @@ function buildPurchaseRows(input) {
       + '<input type="text" data-gtq="max" value="' + esc(String(thi)) + '" style="width:2.6em;text-align:center" maxlength="1" inputmode="numeric" aria-label="最低档" title="最低可接受到哪一档（范围）：1-5">'
     ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('用票：' + (tm === 'auto' ? '脚本算着买' : '先啃库存里的票，不够再买')
-      + ' · 先用 Q' + tlo + '，没有再按箭头往下试到 Q' + thi
-      + '（左侧＝优先档，右侧＝最低可接受档）· 一次买齐' + (bulk ? '开' : '关')) + '</span></div>');
+      + ' · Q' + tlo + ' → Q' + thi + '（左＝优先档，右＝最低可接受档；两格填一样就是只用这一档）') + '</span></div>');
     // 导购：批注黄色（鲜艳），暂不开放
     rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-guide" style="margin-left:8px">待开发</span></div>');
     box.innerHTML = rows.join('');
@@ -7006,7 +7001,7 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-modebtn.primary{border-color:#3c6ea5;background:#1b3350}',
       '#ecl-auto-panel .ecl-goldbtn{color:#8ab4f8;border-color:#2f4d70}',
       '#ecl-auto-panel .ecl-viewrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
-      '#ecl-auto-panel .ecl-prio{flex:0 0 auto;margin-left:auto;text-align:right;font-size:11px;color:#8b98a8}',
+      '#ecl-auto-panel .ecl-prio{flex:0 0 auto;margin-left:auto;text-align:right;font-size:12px;font-weight:600;color:#5aa9ff}',
       /* 2026-12-06 Human：导购批注要黄色、鲜艳一点 */
       '#ecl-auto-panel .ecl-goldbtn{flex:0 0 88px;width:88px;box-sizing:border-box;text-align:center;padding-left:0;padding-right:0}',
       '#ecl-auto-panel .ecl-guide{color:#ffcf3d;font-weight:600;font-size:12px}',
