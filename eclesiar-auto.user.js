@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.45
+// @version      0.5.46
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.45';
+  var VERSION = '0.5.46';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -6080,10 +6080,14 @@ function buildPurchaseRows(input) {
     rows.push(head('挖金矿', 'mineRun',
       '<span class="ecl-sub">' + (am ? '自动' : '只算') + '</span>'
       + sw(am, 'mine')
-      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3em;text-align:center" maxlength="1" inputmode="numeric" placeholder="1/2" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
+      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3.4em;text-align:center" maxlength="1" inputmode="numeric" placeholder="1或2" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
       + '<span class="ecl-sub">小时</span>'
     ));
-    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt + ' · 目标国 ' + String((pm && pm.countryId) || cur.countryId || '—') + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
+    var mineReg = (pm && pm.mining && pm.mining.nextRegion && pm.mining.nextRegion.name) || '';
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt
+      + (mineReg ? ' · 矿区 ' + mineReg : '')
+      + ' · 要飞的国家 ' + String((pm && pm.countryId) || cur.countryId || '—')
+      + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
     // 快递任务
     var cMax = Number((cfg.p1 && cfg.p1.bread && cfg.p1.bread.courierMax) || 20);
     if (!isFinite(cMax) || cMax <= 0) cMax = 20;
