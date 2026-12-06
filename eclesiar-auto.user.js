@@ -5408,7 +5408,7 @@ function buildPurchaseRows(input) {
     rows.push(head('挖金矿', 'mineRun',
       '<span class="ecl-sub">' + (am ? '自动' : '只算') + '</span>'
       + sw(am, 'mine')
-      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3.2em;text-align:center" maxlength="1" inputmode="numeric" placeholder="空=自动" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
+      + '<input type="text" data-gmineh="1" value="' + esc(hours) + '" style="width:3em;text-align:center" maxlength="1" inputmode="numeric" placeholder="1/2" aria-label="挖矿小时数" title="填 1 = 只挖 1 小时；填 2 = 只挖 2 小时；不填 = 脚本自己算最优">'
       + '<span class="ecl-sub">小时</span>'
     ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(shiftTxt + ' · 目标国 ' + String((pm && pm.countryId) || cur.countryId || '—') + ' · 机票成本 ' + (pm && pm.trip && pm.trip.ok ? (fmtNum(pm.trip.totalGold) + ' G') : '未算')) + '</span></div>');
