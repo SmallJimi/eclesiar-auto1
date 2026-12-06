@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.5
+// @version      0.5.6
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.5';
+  var VERSION = '0.5.6';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2124,12 +2124,13 @@ function buildPurchaseRows(input) {
       '  <div class="ecl-acts">',
       '    <span class="ecl-act"><button data-act="autoRun" class="ecl-btn primary">▶ 开始</button><span class="ecl-hint" style="display:none">点一下自动跑全套，再点一下停</span></span>',
       '    <span class="ecl-act"><button data-act="logView" class="ecl-btn">日志</button><span class="ecl-hint" style="display:none">点开看完整日志，里面能导出/复制</span></span>',
+      '    <span class="ecl-act"><button data-act="settingsToggle" class="ecl-btn">设置</button><span class="ecl-hint" style="display:none">点开是设置页，和日志一样是第二层</span></span>',
       '  </div>',
       // 2026-12-06 Human：日志改成「第二层」——主界面只有「日志」按钮，点进来才是整页
       '  <div class="ecl-logpage">',
       '    <div class="ecl-row"><button data-act="logBack" class="ecl-btn">← 返回</button><span class="ecl-sub" style="margin-left:6px">日志（最近 200 条，可滚动）</span></div>',
       '    <div class="ecl-logbig"></div>',
-      '    <div class="ecl-acts" style="margin:6px 0 0"><span class="ecl-act"><button data-act="expLog" class="ecl-btn">导出日志</button></span><span class="ecl-act"><button data-act="copyLog" class="ecl-btn">复制日志</button></span></div>',
+      '    <div class="ecl-acts" style="margin:6px 0 0"><span class="ecl-act"><button data-act="expLog" class="ecl-btn">导出</button></span><span class="ecl-act"><button data-act="copyLog" class="ecl-btn">复制</button></span><span class="ecl-act"><button data-act="clearLog" class="ecl-btn">清空</button></span></div>',
       '  </div>',
       '  <div class="ecl-foot">来源图例：接口=服务端真值 · DOM=页面兜底 · 推断=字段推导</div>',
       '</div>'
@@ -2170,6 +2171,7 @@ function buildPurchaseRows(input) {
         render();
       }
       else if (act === 'copyLog') { copyLog(); }
+      else if (act === 'clearLog') { clearLog(); }
       else if (act === 'foldLog') {
         try {
           cfg.ui = cfg.ui || {};
@@ -2212,7 +2214,11 @@ function buildPurchaseRows(input) {
       else if (act === 'settingsToggle') {
         cfg.ui = cfg.ui || {};
         cfg.ui.settingsOpen = !cfg.ui.settingsOpen;
-        saveCfg(); renderBreadSafe();
+        cfg.ui.logView = false;
+        saveCfg();
+        // 2026-12-06：设置是第二层页面，根节点的 ecl-setmode 由 render() 统一重算，
+        //   只 renderBreadSafe() 会重建行却不摘类名 —— 表现就是「点返回没反应」
+        render();
       }
       else if (act === 'promoRedeem') { promoRedeem().catch(function (e) { log('warn', '兑换码', (e && e.message) || ''); }); }
       else if (act === 'supplyBuy') {
@@ -4130,11 +4136,14 @@ function buildPurchaseRows(input) {
     var verBox = el.root.querySelector('.ecl-ver');
     if (verBox) verBox.innerHTML = updateHtml();
     var html = [];
-    // 2026-12-06 Human：「设置的按钮能否大一圈」——用专门的 ecl-btn-lg（比 ecl-btn 大一档）
-    html.push('<div class="ecl-row"><button data-act="settingsToggle" class="ecl-btn ecl-btn-lg">' + (uiOpen ? '收起设置' : '设置') + '</button></div>');
+    // 2026-12-06 Human：设置内容改成第二层页面（按钮在底部动作条），这里只留一个「← 返回」
+    if (uiOpen) {
+      html.push('<div class="ecl-row ecl-setrow"><button data-act="settingsToggle" class="ecl-btn">← 返回</button>'
+        + '<span class="ecl-sub" style="margin-left:6px">设置（改完立刻生效，会存到本地）</span></div>');
+    }
     for (var i = 0; i < BREAD_PANEL_ROWS.length; i++) {
       var r = BREAD_PANEL_ROWS[i];
-      if (r.s === 1 && !uiOpen) continue;
+      var rowCls = (r.s === 1) ? 'ecl-row ecl-setrow' : 'ecl-row ecl-mainrow';
       var v = bc[r.k];
       var ctrl;
       if (r.t === 'qdir') {
@@ -4165,9 +4174,9 @@ function buildPurchaseRows(input) {
       var goldTxt = '';
       if (r.gold) { var gw = goldNow(); goldTxt = '<span class="ecl-gold" title="钱包 wallet[1] 现量（黄金，现读 getuser，不写常量）">（现有 ' + (gw == null ? '—' : gw) + '）</span>'; }
       var hintTxt = r.hint ? '<span class="ecl-hintline">' + esc(deReal(r.hint)) + '</span>' : '';
-      html.push('<div class="ecl-row"><span class="k">' + esc(r.label) + '</span><span class="v">' + ctrl + goldTxt + hintTxt + '</span></div>');
+      html.push('<div class="' + rowCls + '"><span class="k">' + esc(r.label) + '</span><span class="v">' + ctrl + goldTxt + hintTxt + '</span></div>');
     }
-    html.push(supplyBudgetHtml());
+    html.push('<div class="ecl-mainrow">' + supplyBudgetHtml() + '</div>');
     box.innerHTML = html.join('');
   }
 
@@ -4284,6 +4293,19 @@ function buildPurchaseRows(input) {
     } catch (e) { }
   }
   // 2026-12-06 Human：整页日志——进页面时滚到底，之后每条日志实时追加
+  // 2026-12-06 Human：「清空」这个按钮要真管用——清掉内存里的日志，之后的日志重新累积
+  function clearLog() {
+    try {
+      state.logs = [];
+      if (el.root) {
+        var a = el.root.querySelector('.ecl-logbig');
+        if (a) a.innerHTML = '<div class="ecl-li">（已清空）</div>';
+        var b2 = el.root.querySelector('.ecl-log');
+        if (b2) b2.innerHTML = '';
+      }
+      log('info', '面板', '日志已清空（之后的日志重新累积）');
+    } catch (e) { }
+  }
   function renderLogPage() {
     try {
       if (!el.root) return;
@@ -4311,6 +4333,8 @@ function buildPurchaseRows(input) {
       if (el.root) {
         if (cfg.ui && cfg.ui.logView) el.root.classList.add('ecl-logmode');
         else el.root.classList.remove('ecl-logmode');
+        if (cfg.ui && cfg.ui.settingsOpen) el.root.classList.add('ecl-setmode');
+        else el.root.classList.remove('ecl-setmode');
       }
       if (cfg.ui && cfg.ui.logView) renderLogPage();
     } catch (e) { }
@@ -5559,6 +5583,12 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel.ecl-logmode .ecl-acts{display:none}',
       '#ecl-auto-panel.ecl-logmode .ecl-logpage .ecl-acts{display:flex}',
       '#ecl-auto-panel .ecl-btn.ecl-btn-lg{padding:6px 14px;font-size:12.5px;border-radius:8px}',
+      // 2026-12-06 Human：设置是第二层页面，不再是展开折叠
+      '#ecl-auto-panel .ecl-setrow{display:none}',
+      '#ecl-auto-panel.ecl-setmode .ecl-setrow{display:flex}',
+      '#ecl-auto-panel.ecl-setmode .ecl-mainrow{display:none}',
+      '#ecl-auto-panel.ecl-setmode .ecl-body > .ecl-sec:not(.ecl-bread){display:none}',
+      '#ecl-auto-panel.ecl-setmode .ecl-acts{display:none}',
       '#ecl-auto-panel .ecl-btn.ecl-runon{border-color:#8b2f2f;background:#3a1d1d;color:#ff9b9b}',
       '#ecl-auto-panel .ecl-li{color:#9aa4b0;white-space:pre-wrap;word-break:break-all}',
       '#ecl-auto-panel .ecl-li span{color:#5d6672}',
