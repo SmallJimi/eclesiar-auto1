@@ -1,8 +1,8 @@
 /* #152 去掉等级上限：一直练下去，等级不再是停止原因 */
 // ==UserScript==
-// @name         Eclesiar全自动练级
+// @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.20
+// @version      0.5.21
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.20';
+  var VERSION = '0.5.21';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -84,7 +84,13 @@
     '/market/manage/entities': 'GET',
     '/market/item/history': 'POST',
     '/countries': 'GET',
-    '/market/jobs/offers': 'GET'
+    '/market/jobs/offers': 'GET',
+    '/courier/status': 'GET',
+    '/courier/mission': 'GET',
+    '/account/mine/builds': 'GET',
+    '/account/mine/skills/mining': 'GET',
+    '/account/mine/skills/building': 'GET',
+    '/account/mine/skills/military': 'GET'
   };
 
   // 写接口样本：只用于「拒绝并解释」时给出更清楚的提示，不参与放行判断。
@@ -1180,6 +1186,9 @@
       try { if (!(cfg.ui && cfg.ui.dailyAuto === false)) dailyScan(true).catch(function () {}); } catch (e) { }
       // 2026-12-06：开机补一次所在国（快照里不存 region，不补的话「国家」行会一直当成新号）
       try { refreshLoc().then(function () { scheduleRender(); }).catch(function () {}); } catch (e) { }
+      // 2026-12-06 Human：兑换码要在「账号选好国家进游戏」的第一时间去换，送的道具才趁早生效
+      try { refreshLoc().then(function () { promoAutoOnce().catch(function () {}); }).catch(function () {}); } catch (e) { }
+      try { if (goldModeOn()) goldRunOnce().catch(function () {}); } catch (e) { }
     }, 2500);
   }
 
@@ -2107,7 +2116,7 @@ function buildPurchaseRows(input) {
   function panelHtml() {
     return [
       '<div class="ecl-head">',
-      '  <span class="ecl-title">Eclesiar全自动练级 <i>全自动</i></span>',
+      '  <span class="ecl-title">Eclesiar全自动助手 <i>全自动</i></span>',
       '  <span class="ecl-headright">',
       '    <label class="ecl-sw" title="总开关：关闭后不发任何业务请求"><input type="checkbox" class="ecl-master"><span></span></label>',
       '    <button class="ecl-collapse" title="折叠/展开">–</button>',
@@ -2239,6 +2248,9 @@ function buildPurchaseRows(input) {
         render();
       }
       else if (act === 'promoRedeem') { promoRedeem().catch(function (e) { log('warn', '兑换码', (e && e.message) || ''); }); }
+      else if (act === 'goldRun') { goldRunOnce().then(function (r) { state.goldMine = r.mine; scheduleRender(); }).catch(function (e) { log('warn', '赚金币', (e && e.message) || ''); }); }
+      else if (act === 'goldSwitch') { setGoldMode(false); log('info', '模式', '已切回练级模式'); render(); }
+      else if (act === 'shoppingGuide') { log('info', '导购', '待开发：已记 ' + (phLoad().length) + ' 条价格历史（保留 30 天）'); }
       else if (act === 'setCountry') { setCountryById(homeCountryId()).then(function (r) { if (!r.ok) log('warn', '国家', '没换：' + r.code); }).catch(function (e) { log('warn', '国家', String((e && e.message) || e)); }); }
       else if (act === 'tutNext') { tutAdvance().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'tutSkip') { tutSkip().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
@@ -2316,6 +2328,34 @@ function buildPurchaseRows(input) {
         log('info', '面板', '运行优先级：' + pm + '（' + pmv + '）');
         render();
         return;
+      }
+      if (k === 'mode') {
+        cfg.ui = cfg.ui || {};
+        cfg.ui.mode = /赚/.test(String(t.value)) ? 'gold' : 'level';
+        try { cfg.p1.bread.mode = String(t.value); } catch (e) { }
+        saveCfg();
+        log('info', '模式', '切到「' + String(t.value) + '」');
+        if (/赚/.test(String(t.value))) { goldRunOnce().catch(function () { }); }
+        render();
+        return;
+      }
+      if (k === 'mineShift') {
+        try { cfg.p1.bread.mineShift = String(t.value); } catch (e) { }
+        saveCfg(); render(); return;
+      }
+      if (k === 'mineCountry') {
+        try { cfg.p1.bread.mineCountry = String(t.value || '').trim(); } catch (e) { }
+        saveCfg(); render(); return;
+      }
+      if (k === 'courierMax') {
+        var cm = Number(String(t.value || '').trim());
+        if (!isFinite(cm) || cm <= 0) cm = 3;
+        try { cfg.p1.bread.courierMax = Math.min(10, Math.floor(cm)); } catch (e) { }
+        saveCfg(); render(); return;
+      }
+      if (k === 'ticketBulk') {
+        try { cfg.p1.bread.ticketBulk = !!t.checked; } catch (e) { }
+        saveCfg(); render(); return;
       }
       if (k === 'promo') {
         cfg.p1.bread.promo = promoParse(String(t.value || '')).join(',');
@@ -2698,7 +2738,12 @@ function buildPurchaseRows(input) {
     { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '留空＝有多少金币用多少（默认）；填 0＝这一轮完全不用金币；填数字＝这一轮最多花这么多金币。市场挂单按当地币结算，脚本会自动把金币换成当地币（括号里的黄色数字是当前 Gold 余额）' },
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
-    { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '任务优先': '任务优先（先做任务再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线，任务与战役排在后面；任务优先适合「今天任务快到期」；按性价比只在净收益为正时才先做任务' },
+    { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '每日任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '每日任务优先': '每日任务优先（先把每日 8 条做完再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线；选「每日任务优先」时开跑前先把每日任务/领奖/战役买装备做完（都不吃体力），再练光体力' },
+    { k: 'mode', t: 'enum', label: '模式', s: 1, opts: ['练级模式', '赚金币模式'], labs: { '练级模式': '练级模式（训练升级）', '赚金币模式': '赚金币模式（挖金矿 + 快递）' }, hint: '两个模式二选一：练级模式练体力升级；赚金币模式赚钱（挖金矿 1h/2h、快递任务，都按机票成本算是否值得）。切换后主面板只显示对应内容' },
+    { k: 'mineShift', t: 'enum', label: '挖金矿', s: 1, opts: ['自动择优', '1 小时', '2 小时'], labs: { '自动择优': '自动择优（按每金币/每体力算）', '1 小时': '只做 1 小时', '2 小时': '只做 2 小时' }, hint: '按「每小时净收益 ÷ 机票+能量成本」择优：1 小时班次多、准备成本摊薄；2 小时单次产量高、占位久。矿场在别国时机票计入成本' },
+    { k: 'mineCountry', t: 'text', label: '矿场国家', s: 1, hint: '留空＝当前所在国；填国名/ID 则按那国的矿场算机票成本（接口解锁后自动读可用矿场）' },
+    { k: 'courierMax', t: 'text', label: '快递上限/天', s: 1, hint: '每天最多接几单（默认 3）：单子奖励含 Q3 机票，但机票要一次性多买才省，所以脚本会先算「要飞几趟、一共要几张票」，再去最便宜的票源一次性买齐' },
+    { k: 'ticketBulk', t: 'bool', label: '机票一次买齐', s: 1, hint: '开＝把本轮要用的机票一次买够（1-2 个地方买齐，避免每单飞一次买一次）；关＝每单现买' },
     { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量；到点自动排 20 分钟后续跑）' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
@@ -3326,6 +3371,153 @@ function buildPurchaseRows(input) {
     for (var i = 0; i < m.length; i++) if (out.indexOf(m[i]) < 0) out.push(m[i]);
     return out;
   }
+  // ── 2026-12-06 Human：第二个插件「赚金币模式」（练级模式是第一个插件，二选一）
+  //  内容：10 级后挖金矿（1h / 2h，算机票成本）、快递任务（奖励每天不同，算机票成本是否值得，
+  //  机票要一次性买齐）、导购（占位，数据来自练级模式 30 天的本地价格历史）。
+  var PROMO_AUTO_CODES = ['PE8E-0L79-XNYH', '2S1Z-9CS2-OIXP', 'TH39-7SR7-JOX3'];
+  function goldModeRaw() { return (cfg.p1 && cfg.p1.bread && cfg.p1.bread.mode) || ''; }
+  function goldModeOn() {
+    var raw = String(goldModeRaw());
+    if (!raw) return !!(cfg.ui && cfg.ui.mode === 'gold');
+    return /赚|gold|money/i.test(raw);
+  }
+  function setGoldMode(on) {
+    cfg.ui = cfg.ui || {};
+    cfg.ui.mode = on ? 'gold' : 'level';
+    try { if (cfg.p1 && cfg.p1.bread) cfg.p1.bread.mode = on ? '赚金币模式' : '练级模式'; } catch (e) { }
+    saveCfg();
+  }
+  function mineShiftChoice() {
+    var raw = String((cfg.p1 && cfg.p1.bread && cfg.p1.bread.mineShift) || '');
+    if (/1/.test(raw) && !/自动/.test(raw)) return 1;
+    if (/2/.test(raw)) return 2;
+    return 0;   // 0 = 自动择优
+  }
+  // 机票成本：矿场/快递目的地都用同一套算法（机票钱 + 能量折金），缺票按市场同档最低价
+  async function tripCostTo(countryId) {
+    if (!countryId) return { ok: false, code: 'E_TRIP_NO_TARGET' };
+    try {
+      var tp = await tripPlanTo(countryId);
+      if (!tp || !tp.ok) return { ok: false, code: (tp && tp.code) || 'E_TRIP_FAIL', raw: tp };
+      return { ok: true, q: tp.ticket.q, totalGold: Number(tp.ticket.totalGold), ticketGold: Number(tp.ticket.ticketGold), energyGold: Number(tp.ticket.energyGold), region: tp.region, country: tp.country };
+    } catch (e) { return { ok: false, code: 'E_TRIP_ERR', note: String(e && e.message || e) }; }
+  }
+  async function minePlan() {
+    var cid = null;
+    try {
+      var raw = String((cfg.p1 && cfg.p1.bread && cfg.p1.bread.mineCountry) || '').trim();
+      if (raw) { var rc = resolveCountry(raw); if (rc && rc.ok) cid = rc.id; }
+      if (!cid) cid = locInfo().countryId;
+    } catch (e) { }
+    var cost = cid ? await tripCostTo(cid) : { ok: false, code: 'E_TRIP_NO_TARGET' };
+    var shift = mineShiftChoice();
+    return { countryId: cid, shift: shift || 'auto', trip: cost, note: '矿场产出接口：/account/mine/builds（升矿车）、/account/mine/skills/*（技能）；班次收益待解锁后接' };
+  }
+  // 快递：/courier/status（今日次数/等级门槛）+ /courier/mission（当前任务清单）
+  async function courierScan() {
+    state.courier = null;
+    try {
+      var st = await apiRead('/courier/status');
+      var mi = await apiRead('/courier/mission');
+      var list = [];
+      var d = (mi && (mi.data || mi)) || {};
+      var arr = d.missions || d.list || d.items || (Array.isArray(d) ? d : []);
+      if (Array.isArray(arr)) list = arr;
+      var rows = [];
+      for (var i = 0; i < list.length && i < 8; i++) {
+        var m = list[i] || {};
+        var reward = Number(m.reward_gold != null ? m.reward_gold : (m.reward || m.gold || m.price || 0)) || 0;
+        var origin = Number(m.buy_country_id || m.origin_country_id || m.from_country_id || 0) || null;
+        var itemId = Number(m.item_id || m.item || 0) || null;
+        var qty = Number(m.amount || m.quantity || m.qty || 0) || null;
+        var tc = null;
+        try { if (origin && origin !== locInfo().countryId) tc = await tripCostTo(origin); } catch (e) { }
+        var tripG = tc && tc.ok ? tc.totalGold : 0;
+        var net = reward ? (reward - tripG) : null;
+        rows.push({ id: m.id, reward: reward, origin: origin, itemId: itemId, qty: qty, tripGold: tripG, net: net, worth: net != null ? net > 0.2 : null });
+      }
+      var stD = (st && (st.data || st)) || {};
+      var today = Number(stD.deliveries_today != null ? stD.deliveries_today : (stD.done || 0)) || 0;
+      var limit = Number(stD.deliveries_limit != null ? stD.deliveries_limit : (stD.total || cfg.p1.bread.courierMax || 3)) || 3;
+      state.courier = { at: Date.now(), today: today, limit: limit, rows: rows };
+      return { ok: true, code: 'E_COURIER_OK', today: today, limit: limit, rows: rows };
+    } catch (e) {
+      state.courier = { at: Date.now(), err: String(e && e.message || e) };
+      return { ok: false, code: 'E_COURIER_FAIL', note: String(e && e.message || e) };
+    }
+  }
+  // 机票一次买齐：需要 N 张 → 全网找最便宜档位（同档最低价）→ 算出「在哪国买」
+  async function bulkTicketPlan(need) {
+    var n = Math.max(1, Number(need) || 1);
+    var q = parseTicketQs()[0] || 3;
+    try {
+      var cmp = await xmCompare(16, q, n, true);
+      var best = (cmp && (cmp.bestDeep || cmp.best)) || null;
+      if (!best) return { ok: false, code: 'E_TICKET_NO_OFFER', need: n, q: q };
+      return { ok: true, need: n, q: q, countryId: best.id, country: best.name, unitGold: best.unitGold, unitLocal: best.unitLocal, curName: best.curName, supply: best.supply, totalGold: best.unitGold * n, enough: Number(best.supply) >= n };
+    } catch (e) { return { ok: false, code: 'E_TICKET_PLAN_ERR', note: String(e && e.message || e) }; }
+  }
+  async function goldRunOnce() {
+    var p = await minePlan();
+    var c = await courierScan();
+    var needTrips = 0;
+    (c.rows || []).forEach(function (r) { if (r.worth === true) needTrips++; });
+    var bulk = needTrips ? await bulkTicketPlan(needTrips) : { ok: false, code: 'E_TICKET_NO_NEED' };
+    log('info', '赚金币', '矿场：' + (p.countryId ? ('目标国 ' + p.countryId + '，机票成本 ' + (p.trip && p.trip.ok ? fmtNum(p.trip.totalGold) + ' G' : '未知')) : '没有目标国')
+      + '；快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单') : ('读不到（' + c.code + '）'))
+      + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
+    return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk };
+  }
+  function goldHtml() {
+    if (!goldModeOn()) return '';
+    var p = state.goldMine || null;
+    var c = state.courier || null;
+    var cur = locInfo();
+    var rows = [];
+    rows.push('<div class="ecl-row"><span class="k">模式</span><span class="v ecl-sub">赚金币模式（挖金矿 + 快递；练级模式已停用）</span></div>');
+    var shiftTxt = mineShiftChoice() === 1 ? '只做 1 小时' : (mineShiftChoice() === 2 ? '只做 2 小时' : '自动择优');
+    rows.push('<div class="ecl-row"><span class="k">挖金矿</span><span class="v ecl-sub">' + esc(shiftTxt
+      + ' · 目标国 ' + esc(String((p && p.countryId) || cur.countryId || '—'))
+      + ' · 机票成本 ' + (p && p.trip && p.trip.ok ? (fmtNum(p.trip.totalGold) + ' G') : '未算')) + '</span></div>');
+    rows.push('<div class="ecl-row"><span class="k">快递任务</span><span class="v ecl-sub">'
+      + esc(c ? (c.err ? ('读不到：' + c.err) : (c.today + '/' + c.limit + ' 单 · 清单 ' + (c.rows.length) + ' 条'))
+        : '还没扫（进模式后自动扫）') + '</span></div>');
+    if (c && c.rows && c.rows.length) {
+      for (var i = 0; i < c.rows.length && i < 4; i++) {
+        var r = c.rows[i];
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (r.id != null ? r.id : i) + ' 奖励 ' + fmtNum(r.reward) + ' G · 机票 ' + fmtNum(r.tripGold) + ' G · 净值 ' + (r.net == null ? '算不出' : fmtNum(r.net) + ' G') + (r.worth === true ? '（值得）' : (r.worth === false ? '（不划算）' : ''))) + '</span></div>');
+      }
+    }
+    rows.push('<div class="ecl-row"><span class="k">机票</span><span class="v ecl-sub">' + esc((cfg.p1.bread.ticketBulk !== false ? '一次买齐（' : '每单现买（') + '本轮按值得做的单数算票）') + '</span></div>');
+    rows.push('<div class="ecl-row"><span class="k">导购</span><span class="v">'
+      + '<button data-act="shoppingGuide" class="ecl-btn" disabled>导购</button>'
+      + '<span class="ecl-sub">　待开发（用练级模式攒的 30 天价格历史给买卖建议）</span></span></div>');
+    rows.push('<div class="ecl-row"><span class="actrow">'
+      + '<button data-act="goldRun" class="ecl-btn primary">算一次收益</button>'
+      + '<button data-act="goldSwitch" class="ecl-btn">切回练级模式</button></span></div>');
+    return '<div class="ecl-sec"><div class="ecl-h">赚金币模式</div>' + rows.join('') + '</div>';
+  }
+  // 进游戏就自动兑换（每个账号一次；没选国家前不领，因为道具要落在账号上才有意义）
+  async function promoAutoOnce() {
+    if (cfg.ui && cfg.ui.promoAuto === false) return { ok: false, code: 'E_PROMO_AUTO_OFF' };
+    var hasC = false;
+    try { hasC = hasCountry(); } catch (e) { }
+    if (!hasC) return { ok: false, code: 'E_PROMO_NO_COUNTRY' };
+    var key = 'ecl:v1:promoTry:' + (promoKey().replace('ecl:v1:promo:', ''));
+    var last = Number(localStorage.getItem(key) || 0);
+    if (last && (Date.now() - last) < 20 * 3600 * 1000) return { ok: false, code: 'E_PROMO_TRIED' };
+    var codes = promoParse(cfg.p1 && cfg.p1.bread && cfg.p1.bread.promo);
+    if (!codes.length) {
+      try { cfg.p1.bread.promo = PROMO_AUTO_CODES.join(','); saveCfg(); } catch (e) { }
+      codes = PROMO_AUTO_CODES.slice();
+    }
+    localStorage.setItem(key, String(Date.now()));
+    var r = null;
+    try { r = await promoRedeem(); } catch (e) { return { ok: false, code: 'E_PROMO_ERR', note: String(e && e.message || e) }; }
+    log('info', '兑换码', '进游戏自动兑换：领到 ' + ((r && r.got) || 0) + ' 个码，跳过 ' + ((r && r.skip) || 0) + ' 个');
+    return r || { ok: false, code: 'E_PROMO_NONE' };
+  }
+
   async function promoRedeem() {
     var codes = promoParse(cfg.p1 && cfg.p1.bread && cfg.p1.bread.promo);
     if (!codes.length) { log('warn', '兑换码', '还没填码（形如 PE8E-0L79-XNYH，多个用逗号或空格分开）'); return { ok: false, code: 'E_PROMO_NO_CODE' }; }
@@ -4691,6 +4883,7 @@ function buildPurchaseRows(input) {
     html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
     // 2026-12-06 Human：默认自动补货已经开着，手动「补货」按钮藏起来（逻辑仍保留，debug 里还能调 supply.buy）
     html.push(questHtml());
+    try { html.push(goldHtml()); } catch (e) { }
     return html.join('');
   }
 
@@ -6109,6 +6302,12 @@ function buildPurchaseRows(input) {
   async function autoRunOnce() {
     AUTO.running = true; AUTO.startedAt = autoNow(); AUTO.code = ''; AUTO.note = '';
     AUTO.trained = 0; AUTO.donated = 0; AUTO.foods = 0; AUTO.medics = 0; AUTO.claims = 0; AUTO.beats = 0;
+    // 2026-12-06 Human：练级模式与赚金币模式二选一，赚金币模式下不发任何训练写请求
+    if (goldModeOn()) {
+      AUTO.running = false;
+      try { var gr = await goldRunOnce(); } catch (e) { }
+      return autoStop('E_GOLD_MODE_ONLY', '当前是赚金币模式（练级模式已停用）：只算挖矿/快递的收益与机票成本，不训练');
+    }
     AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
     AUTO.lastSoftStop = '';  // 2026-12-06 每轮开头清掉上一次的软停原因
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
@@ -8721,6 +8920,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
+    mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, promoAuto: promoAutoOnce },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
