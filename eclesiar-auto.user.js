@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.3
+// @version      0.5.4
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.3';
+  var VERSION = '0.5.4';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2122,10 +2122,10 @@ function buildPurchaseRows(input) {
       '  <div class="ecl-sec ecl-p3" style="display:none"></div>',
       '  <div class="ecl-sec ecl-mods" style="display:none"></div>',
       '  <div class="ecl-acts">',
-      '    <span class="ecl-act"><button data-act="autoRun" class="ecl-btn primary">开始 / 停止</button><span class="ecl-hint" style="display:none">点一下自动跑全套，再点一下停</span></span>',
+      '    <span class="ecl-act"><button data-act="autoRun" class="ecl-btn primary">▶ 开始</button><span class="ecl-hint" style="display:none">点一下自动跑全套，再点一下停</span></span>',
       '    <span class="ecl-act"><button data-act="expLog" class="ecl-btn">导出日志</button><span class="ecl-hint" style="display:none">卡住时点这个，把整包日志发我</span></span>',
       '  </div>',
-      '  <div class="ecl-log"></div>',
+      '  <div class="ecl-log" data-act="foldLog" title="点一下展开 / 收起日志"></div>',
       '  <div class="ecl-foot">来源图例：接口=服务端真值 · DOM=页面兜底 · 推断=字段推导</div>',
       '</div>'
     ].join('');
@@ -2153,6 +2153,14 @@ function buildPurchaseRows(input) {
       /* #161 界面精简：面板只剩「开始/停止」「导出日志」两个动作，另保留多号同 IP 的人工确认条 */
       if (act === 'expLog') { downloadLogFile(); }
       else if (act === 'autoRun') { autoToggle(); }
+      else if (act === 'foldLog') {
+        try {
+          cfg.ui = cfg.ui || {};
+          cfg.ui.openLog = !cfg.ui.openLog;
+          applyLogFold();
+          saveCfg();
+        } catch (e) { log('warn', '面板', '日志框展开失败：' + ((e && e.message) || e)); }
+      }
       else if (act === 'confirmIp') { confirmIp(); }
       else if (act === 'xmFresh') {
         state.xm = null; renderSafe();
@@ -3072,9 +3080,9 @@ function buildPurchaseRows(input) {
     } else {
       var picked = (q.next || []).map(function (p) { return stepText(p, true); }).join(' ｜ ');
       out.push('<div class="ecl-row"><span class="v">' + esc('按性价比，优先做：' + (picked || '（没有净值为正的，这轮不做任务）')) + '</span></div>');
-      if (q.skipped && q.skipped.length) {
-        out.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('先不做：' + q.skipped.join(' ； ')) + '</span></div>');
-      }
+      // 2026-12-06 Human：「这段文字没有显示的必要」——「先不做：…#（算不出净值）」整行不再上屏
+      //   数据仍留在 state.quests.skipped 里，排查时看 debug 就够
+      void q.skipped;
     }
     if ((q.nextAll || q.next || []).some(function (p) { return p.next.abroad; })) {
       out.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('要出国做：一趟 ≈ ' + (q.travelGold == null ? '?' : fmtNum(q.travelGold)) + ' G（机票 + 能量折金），已从奖励里扣掉再比') + '</span></div>');
@@ -4243,7 +4251,29 @@ function buildPurchaseRows(input) {
       window.__ECL_DIAG_OBS__ = obs;
     } catch (e) {}
   }
-  function render() { renderRaw(); hideDiagRows(); ensureDiagObserver(); }
+  // 2026-12-06 Human：「点了看不出当前状态」——按钮文字与配色跟着 AUTO.running 走
+  function syncRunBtn() {
+    try {
+      if (!el.root) return;
+      var b = el.root.querySelector('[data-act="autoRun"]');
+      if (!b) return;
+      var on = !!AUTO.running;
+      var want = on ? ('■ 停止（运行中' + (AUTO.step && AUTO.step !== 'stopped' && AUTO.step !== 'done' ? ' · ' + AUTO.step : '') + '）') : '▶ 开始';
+      if (b.textContent !== want) b.textContent = want;
+      if (on) { if (!b.classList.contains('ecl-runon')) b.classList.add('ecl-runon'); }
+      else if (b.classList.contains('ecl-runon')) b.classList.remove('ecl-runon');
+    } catch (e) { }
+  }
+  function applyLogFold() {
+    try {
+      if (!el.root) return;
+      var box = el.root.querySelector('.ecl-log');
+      if (!box) return;
+      if (cfg.ui && cfg.ui.openLog) box.classList.add('ecl-lg');
+      else box.classList.remove('ecl-lg');
+    } catch (e) { }
+  }
+  function render() { renderRaw(); hideDiagRows(); ensureDiagObserver(); syncRunBtn(); applyLogFold(); }
 
   function renderRaw() {
     if (!el.root) return;
@@ -4504,15 +4534,35 @@ function buildPurchaseRows(input) {
   function downloadLogFile() {
     var b = exportLogText();
     if (!b) return;
+    var name = 'eclesiar-log-' + (state.accId || state.username || 'anon') + '-' + Date.now() + '.txt';
+    // 2026-12-06 Human「导出后文件打不开」：原来 a 没挂进 DOM 就 click()，有浏览器会直接吞掉；
+    //   另外退回脚本管理器自带下载器（blob 被拦时它能拿到），最后一条路是弹文本框手动复制。
     try {
-      var blob = new Blob([b.text], { type: 'text/plain;charset=utf-8' });
+      // 2026-12-06 Human「导出后文件打不开」：原来是纯 LF + 无 BOM，Windows 记事本/手机打开会挤成一行或糊编码
+      var txt2 = '\uFEFF' + String(b.text).replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '\r\n');
+      var blob = new Blob([txt2], { type: 'text/plain;charset=utf-8' });
       var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'eclesiar-log-' + (state.accId || state.username || 'anon') + '-' + Date.now() + '.txt';
+      var url = URL.createObjectURL(blob);
+      a.href = url;
+      a.download = name;
+      a.style.position = 'fixed'; a.style.left = '-9999px'; a.style.top = '0';
+      document.body.appendChild(a);
       a.click();
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 3000);
-      log('ok', '面板', '排查包已下载（' + b.sent + ' 条）');
-    } catch (e) { log('err', '面板', '下载失败：' + e.message); }
+      setTimeout(function () {
+        try { if (a.parentNode) a.parentNode.removeChild(a); } catch (e1) { }
+        try { URL.revokeObjectURL(url); } catch (e2) { }
+      }, 5000);
+      try {
+        if (typeof GM_download === 'function') {
+          GM_download({ url: url, name: name, saveAs: true, onerror: function () { fallbackCopy(b.text); } });
+        }
+      } catch (e3) { }
+      log('ok', '面板', '排查包已导出（' + b.sent + ' 条 / ' + Math.round(txt2.length / 1024) + ' KB，已存到浏览器下载目录）→ ' + name
+        + '；没收到文件就再点一次，或看下面弹出的文本框');
+    } catch (e) {
+      log('err', '面板', '导出失败（' + ((e && e.message) || e) + '）：改成弹文本框复制');
+      fallbackCopy(b.text);
+    }
   }
 
   /* ─────────────── #126 一键全流程：Human 只点一次「开始」 ─────────────── */
@@ -5460,7 +5510,10 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-btn.primary{border-color:#2f6f3f;background:#1d3323;color:#7ee787}',
       '#ecl-auto-panel .ecl-btn.danger{border-color:#6b2b2b;background:#2a1616;color:#ffb3b3}',
       '#ecl-auto-panel .ecl-btn.sm{margin-left:6px;padding:1px 6px;flex:0 0 auto}',
-      '#ecl-auto-panel .ecl-log{display:none;max-height:0;overflow:auto;background:#12151a;border:1px solid #232830;border-radius:6px;padding:4px 6px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;line-height:1.5}',
+      // 2026-12-06 Human：「日志框不见了，脚本在做什么完全不知道」——恢复成 3 行小窗，点一下展开
+      '#ecl-auto-panel .ecl-log{display:block;max-height:58px;overflow:auto;background:#12151a;border:1px solid #232830;border-radius:6px;padding:4px 6px;font-family:ui-monospace,Consolas,monospace;font-size:10.5px;line-height:1.5;cursor:pointer}',
+      '#ecl-auto-panel .ecl-log.ecl-lg{max-height:190px}',
+      '#ecl-auto-panel .ecl-btn.ecl-runon{border-color:#8b2f2f;background:#3a1d1d;color:#ff9b9b}',
       '#ecl-auto-panel .ecl-li{color:#9aa4b0;white-space:pre-wrap;word-break:break-all}',
       '#ecl-auto-panel .ecl-li span{color:#5d6672}',
       '#ecl-auto-panel .ecl-li em{color:#6e7681;font-style:normal}',
