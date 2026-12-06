@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.48
+// @version      0.5.50
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.48';
+  var VERSION = '0.5.50';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5787,11 +5787,13 @@ function buildPurchaseRows(input) {
       if (j && latest && (!j.url || /YOUR-ORG|YOUR-USER/.test(j.url))) j.url = u;
       // 2026-12-06：正文是从镜像那取到的（raw 还在给旧版）时，下载也必须走同一个镜像，否则「查到新版、下到旧版」
       if (j && latest && picked && picked !== origU) j.url = picked;
-      state.update = { ok: true, latest: latest, url: (j && j.url) || '', notes: (j && j.notes) || '', at: now };
-      if (latest && latest !== VERSION) log('info', '更新', '发现新版本 ' + latest + '（当前 ' + VERSION + '）：' + (j.notes || '') + ' → ' + (j.url || u));
-      else log('info', '更新', '已是最新 ' + VERSION);
+      state.update = { ok: true, latest: latest, url: (j && j.url) || '', notes: (j && j.notes) || '', at: now, manual: !!force };
+      var dvLog = latest ? cmpVer(latest, VERSION) : 0;
+      if (dvLog > 0) log('info', '更新', '发现新版本 ' + latest + '（当前 ' + VERSION + '）：' + (j.notes || '') + ' → ' + (j.url || u));
+      else if (dvLog === 0) log('info', '更新', '已是最新 ' + VERSION);
+      else log('info', '更新', '远端还停在 ' + latest + '（本地 ' + VERSION + ' 比它新 —— raw 的 CDN 没跟上，等几小时再看）');
     } catch (e) {
-      state.update = { ok: false, err: (e && e.message) || String(e), at: now };
+      state.update = { ok: false, err: (e && e.message) || String(e), at: now, manual: !!force };
       log('warn', '更新', '检查更新失败（不影响脚本）：' + ((e && e.message) || e));
     }
     renderBreadSafe();
@@ -5822,9 +5824,19 @@ function buildPurchaseRows(input) {
   function updateHtml() {
     var u = state.update;
     // 2026-12-06 Human：要「检查更新」和「更新」两枚按钮 —— 更新 = 把新版源码下下来存本地，刷新即生效
+    // 2026-12-06 Human 二次：「还没点检查更新它就显示了两个版本号」「箭头看着版本越来越小」
+    //   ⇒ 平时只显示本地版本；只有手动点过检查（u.manual）才把远端版本摆出来，
+    //     并按「远端比本地新 / 一样 / 反而旧（CDN 滞后）」三种情况分开写。
     var shown = VERSION;
-    if (u && u.ok && u.latest) shown = VERSION + (u.latest !== VERSION ? ' → ' + u.latest : '（最新）');
-    else if (u && u.ok === false) shown = VERSION + '（检查失败）';
+    if (u && u.manual) {
+      if (u.ok === false) shown = VERSION + '（检查失败，可再点一次）';
+      else if (u.ok && u.latest) {
+        var dv = cmpVer(u.latest, VERSION);
+        if (dv > 0) shown = VERSION + ' → 新版 ' + u.latest;
+        else if (dv === 0) shown = VERSION + '（已是最新）';
+        else shown = VERSION + '（远端还停在 ' + u.latest + '，CDN 没跟上）';
+      }
+    }
     return '<div class="ecl-row"><span class="k">版本</span><span class="v ecl-vernum">' + esc('v' + shown) + '</span>'
       + '<button data-act="updateCheck" class="ecl-btn sm">检查更新</button>'
       + '<button data-act="updateApply" class="ecl-btn sm">更新</button></div>';
