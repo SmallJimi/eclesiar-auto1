@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.17
+// @version      0.5.18
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.17';
+  var VERSION = '0.5.18';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3986,6 +3986,26 @@ function buildPurchaseRows(input) {
         perTrain: px / q2
       });
     }
+    // 2026-12-06 用户口径修正：体力潜力的上限受「每天能吃的口数」约束。
+    // 一口的能量 = 10 × 质量（Q1=10、Q5=50）。口数不够把体力补满时，买高档等于把有限口数换成更多体力，
+    // 这种情形下「每练成本比 Q1 贵」就不是冤大头，判据要让位给 slotBound。
+    try {
+      var bars0 = autoBars(state.snapshot) || {};
+      var slots0 = Number(bars0.food_limit);
+      var maxE0 = Number(bars0.max_energy), en0 = Number(bars0.energy);
+      var demand0 = (isFinite(maxE0) && isFinite(en0)) ? Math.max(0, maxE0 - en0) : 0;
+      var slotBound = isFinite(slots0) && slots0 > 0 && demand0 > slots0 * 10;
+      out.slotBound = slotBound;
+      out.slots = slots0 || 0;
+      out.demand = demand0;
+      for (var ri = 0; ri < out.rows.length; ri++) {
+        var rr = out.rows[ri];
+        rr.perSlot = 10 * rr.q;                       // 这一档吃一口给多少体力
+        rr.slotEnergyTotal = (isFinite(slots0) && slots0 > 0) ? (10 * rr.q * slots0) : null;
+        if (slotBound) rr.verdict = 'SLOT_BOUND';      // 口数受限 ⇒ 高档合理
+      }
+    } catch (e) { }
+    try { state.priceAudit = out; } catch (e) { }
     out.ok = true;
     return out;
   }
@@ -4631,7 +4651,8 @@ function buildPurchaseRows(input) {
       if (p.unknown && p.unknown.length) html.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('未取到：' + p.unknown.join(' / ')) + '</span></div>');
     }
     html.push(xmHtml());
-    try { html.push(priceAdviceHtml()); } catch (e) { }
+    // 2026-12-06 用户口径：价格判断不显示在面板上，只在内部运算/核对（d.price.advice() 可取，state.priceAudit 留档）
+    // try { html.push(priceAdviceHtml()); } catch (e) { }
 
     html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
     // 2026-12-06 Human：默认自动补货已经开着，手动「补货」按钮藏起来（逻辑仍保留，debug 里还能调 supply.buy）
