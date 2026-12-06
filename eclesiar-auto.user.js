@@ -2,10 +2,10 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.3.1
-// @updateURL    https://raw.githubusercontent.com/YOUR-ORG/eclesiar-auto/main/eclesiar-auto.user.js
-// @downloadURL  https://raw.githubusercontent.com/YOUR-ORG/eclesiar-auto/main/eclesiar-auto.user.js
-// @supportURL   https://raw.githubusercontent.com/YOUR-ORG/eclesiar-auto/main/eclesiar-auto.update.json
+// @version      0.4.0
+// @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
+// @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
+// @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @description  只读巡检 + 训练节奏：总开关 / 分模块开关 / 按账号隔离的 GM 存储 / 统一日志 / 指数退避 / 双通道取数 / 出口 IP 自检与多号同 IP 拦截 / 单实例锁。只读巡检（等级、经验、金币、食物体力、进度、市场在售、最近流水）自动开启；P1 训练节奏与写路径默认 dry-run，需显式打开 liveWrites 且受写预算、节流与 406 全停约束；市场写侧仍未接。
 // @author       dsh
 // @match        https://app.eclesiar.com/*
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.3.1';
+  var VERSION = '0.4.0';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -193,6 +193,7 @@
         buyCount: 'to-target',
         buySource: 'LOCAL',
         buyQ1AfterTrain: TEST_BUILD,     // 实测版默认捐完补买 Q1；发布版默认关
+        autoRestock: TEST_BUILD,         // Human 2026-12-06：自动补货 —— 练级中途没面包/没医疗包就自动按性价比补，不让训练停等
         breadDonateMinBread: 5,
         buyQ1Target: 5,
         allowQ1AsEnergy: false,
@@ -2231,6 +2232,12 @@ function buildPurchaseRows(input) {
         log('info', '机票', '机票Q → ' + parseTicketQs().map(function (x) { return 'Q' + x; }).join(' → ') + '（脚本按机票钱 + 能量折金选）');
         saveCfg(); renderSafe(); return;
       }
+      if (k === 'autoRestock') {
+        cfg.p1.bread.autoRestock = (t.checked === true);
+        saveCfg();
+        log('info', 'AUTO', cfg.p1.bread.autoRestock ? '自动补货已开启：缺货时先扫各国报价，再按性价比下单' : '自动补货已关闭：缺货就停，等你点「补货」');
+        renderSafe(); return;
+      }
       if (k === 'breadQMin' || k === 'breadQMax') {
         var one = String(t.value).match(/[1-5]/);
         if (!one) { log('warn', '面包', '要填 1-5 的数字：' + t.value); renderSafe(); return; }
@@ -2338,6 +2345,7 @@ function buildPurchaseRows(input) {
     { k: 'goldSpendCap', t: 'text', label: '采购预算', gold: true, s: 1, hint: '市场买面包/机票的上限，按本地币结算（真机：Q1 0.085 PLN/个，20 个花 1.7 PLN）；括号里的黄色数字是 Gold 余额' },
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
+    { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 }
   ];
   var BREAD_QDIR_OPTS = ['3-5', '5-3', '4-5', '5-4', '2-5', '5-2', '4-3', '3-4', '1-5', '5-1'];
@@ -3181,6 +3189,42 @@ function buildPurchaseRows(input) {
   // 口径来自 Human：先把「仓库能撑多少体力 / 能捐几次 / 能吃几份」算出来，再判黄金够不够；
   // 不够时 Q1 优先（单位经验最便宜：0.085 PLN 买 5 个 Q1 = 一次训练 +4 经验）。
   // 这里只做「买」，不做「吃」：吃由 autoRefill 在同一轮里按顺序执行。
+  // 2026-12-06 Human「仓库货物不足就自动计算性价比补货，先扫描市场价格看哪个国家最便宜最优」：
+  // 这个函数只做决策，真正的下单仍在 autoSupplyBuy（本国市场落地，立刻能买到）。
+  // 跨国只能作为「提示 + 记账」：飞过去要票 + 体力 + 回程票，本函数不改人物位置。
+  async function autoRestockGuard(why) {
+    var plan = null;
+    try { plan = await supplyBudgetCompute(); } catch (e) { return { ok: false, code: 'E_RESTOCK_PLAN_ERR', msg: (e && e.message) || '' }; }
+    if (!plan || !plan.ok) return { ok: false, code: 'E_RESTOCK_NO_PLAN', msg: (plan && plan.code) || '' };
+    var needs = plan.needs || [];
+    if (!needs.length) return { ok: true, code: 'E_RESTOCK_NO_NEED', bought: [] };
+    // 先扫各国报价（Human 要求的最优国判断）。只读，不发写请求。
+    var cmp = null;
+    try { cmp = await xmCompare(2, 1, 300, true); } catch (e) { cmp = null; }
+    if (cmp && cmp.ok) {
+      var best = cmp.best || null, deep = cmp.bestDeep || null;
+      log('info', 'RESTOCK', '比价：本地 ' + fmtNum(cmp.goldLocal) + ' G/个'
+        + ((best && best.gold != null) ? ' · 最优 ' + (best.country || best.name || '?') + ' ' + fmtNum(best.gold) + ' G/个（供 ' + (best.supply || 0) + '）' : '')
+        + (deep && best && deep.country !== best.country ? ' · 量足的最优 ' + deep.country + ' ' + fmtNum(deep.gold) : '')
+        + (cmp.savePct != null ? ' · 省 ' + Math.round(Number(cmp.savePct) * 100) + '%' : ''));
+      var trip = null;
+      try { trip = await tripPlanFor(Number(best && best.countryId) || 0, Number(best && best.curId) || 0); } catch (e) { trip = null; }
+      if (trip && trip.ok) {
+        // 只有「省下的金币 > 一趟机票钱 + 能量折金」才值得飞；否则老老实实在本国买
+        var saveGold = Number(cmp.goldLocal || 0) - Number(best && best.gold != null ? best.gold : (cmp.goldLocal || 0));
+        var flyNeed = Number(trip.totalGold || 0);
+        var qty = Number((needs[0] && (needs[0].need || needs[0].qty)) || 300);
+        var saveTotal = saveGold * qty;
+        log(saveTotal > flyNeed && flyNeed > 0 ? 'info' : 'info', 'RESTOCK',
+          '飞一趟成本 ' + fmtNum(flyNeed) + ' G（票 ' + (trip.q != null ? 'Q' + trip.q : '?') + ' + 能量折金），'
+          + '这批 ' + qty + ' 个能省 ' + fmtNum(saveTotal) + ' G → '
+          + (saveTotal > flyNeed ? '值得飞；本轮仍先在本国买（人不换国家）' : '不值得飞，本国买'));
+      }
+    }
+    var r = await autoSupplyBuy(why || '自动补货');
+    return r || { ok: false, code: 'E_RESTOCK_NO_RESULT' };
+  }
+
   async function autoSupplyBuy(why) {
     var plan = await supplyBudgetCompute();
     if (!plan || !plan.ok) return { ok: false, code: 'E_SUPPLY_NO_PLAN' };
@@ -3290,19 +3334,50 @@ function buildPurchaseRows(input) {
   //   只在启动后查一次（6 小时内不重复）。清单格式：
   //   { "version":"0.3.1", "url":"...user.js", "notes":"改了什么" }
   //   发现新版只在面板提示 + 日志，不自动覆盖（脚本不自己改自己）。
-  var UPDATE_URL = 'https://raw.githubusercontent.com/YOUR-ORG/eclesiar-auto/main/eclesiar-auto.update.json';
+  // 2026-12-06 Human：仓库确定为 SmallJimi/eclesiar-auto1（main 分支）
+  var UPDATE_URL = 'https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js';
   // 版本号只在文件顶部声明一次（2026-12-06：这里原来还有一份，改版本得改两处，容易漏）
+    // 2026-12-06：页面里的 fetch 被本站/插件包装过，读 body 时可能已被别人 consume（await r.text() 回空串），
+  // 表现为「检查更新永远说已是最新」。改用 XHR 直接拿 responseText，绕开 Response body 的归属问题。
+  function httpGetText(url) {
+    return new Promise(function (res, rej) {
+      try {
+        var X = W.XMLHttpRequest || XMLHttpRequest;
+        var x = new X();
+        x.open('GET', url, true);
+        x.timeout = 20000;
+        x.onload = function () {
+          if (x.status >= 200 && x.status < 300) res(String(x.responseText || ''));
+          else rej(new Error('HTTP ' + x.status));
+        };
+        x.onerror = function () { rej(new Error('网络错误')); };
+        x.ontimeout = function () { rej(new Error('超时')); };
+        x.send();
+      } catch (e) { rej(e); }
+    });
+  }
+
   async function checkUpdateNow(force) {
     var now = Date.now();
     if (!force && state.updateAt && (now - state.updateAt) < 21600000) return state.update || null;
     state.updateAt = now;
     var u = String((cfg && cfg.updateUrl) || UPDATE_URL);
     try {
-      var r = await rawFetch(u, { method: 'GET' });
+      var txtRaw = await httpGetText(u);
       // 2026-12-06 教训：清单用记事本另存会带 UTF-8 BOM，JSON.parse 会直接炸，先剥掉
-      var txt = typeof r.text === 'string' ? r.text.replace(/^\uFEFF/, '').trim() : '';
-      var j = txt ? JSON.parse(txt) : (r.json || null);
+      var txt = (txtRaw || '').replace(/^\uFEFF/, '').trim();
+      if (!txt) throw new Error('清单内容为空');
+      var j = null;
+      try { j = JSON.parse(txt); } catch (e) { j = null; }
+      // 2026-12-06：没维护清单也能更新 —— raw 里的就是 .user.js 本体，版本号直接读头部 @version
+      if (!j || (!j.version && !j.ver)) {
+        var mv = txt.match(/^\/\/\s*@version\s+([0-9A-Za-z_.-]+)/m);
+        var mu = txt.match(/^\/\/\s*@downloadURL\s+(https?:\/\/[^\s]+)/m);
+        if (mv) j = { version: mv[1], url: (mu && !/YOUR-ORG|YOUR-USER/.test(mu[1])) ? mu[1] : u, notes: '（从脚本头部读到的版本）' };
+      }
       var latest = String((j && (j.version || j.ver)) || '');
+      // 2026-12-06：下载地址一律用「刚才真的取到内容的那一条」，避免脚本头里的占位 URL 把人拉到 404
+      if (j && latest && (!j.url || /YOUR-ORG|YOUR-USER/.test(j.url))) j.url = u;
       state.update = { ok: true, latest: latest, url: (j && j.url) || '', notes: (j && j.notes) || '', at: now };
       if (latest && latest !== VERSION) log('info', '更新', '发现新版本 ' + latest + '（当前 ' + VERSION + '）：' + (j.notes || '') + ' → ' + (j.url || u));
       else log('info', '更新', '已是最新 ' + VERSION);
@@ -3321,9 +3396,10 @@ function buildPurchaseRows(input) {
       if (!info || info.ok !== true) return { ok: false, code: 'E_UPDATE_CHECK_FAILED', err: (info && info.err) || '' };
       if (!latest || latest === VERSION) { log('info', '更新', '已经是最新版 v' + VERSION + '，不用更新'); return { ok: false, code: 'E_UPDATE_SAME' }; }
       if (!info.url) { log('warn', '更新', '清单里没有 url，没法下载'); return { ok: false, code: 'E_UPDATE_NO_URL' }; }
-      var r = await rawFetch(String(info.url), { method: 'GET' });
+      var r = await rawFetch(String(info.url), { method: 'GET', credentials: 'omit', cache: 'no-store' });
       // 2026-12-06：源码若带 BOM，==UserScript== 头就在第 1 行前面，头校验会失败
-      var txt = (typeof r.text === 'string') ? r.text.replace(/^\uFEFF/, '') : '';
+      // 同上的 Response 教训：这里也必须 await r.text()
+      var txt = ((await httpGetText(String(info.url)))) .replace(/^\uFEFF/, '');
       if (!txt || txt.length < 20000) throw new Error('下载到的内容太小（' + txt.length + ' 字节），不像完整脚本');
       if (!/==UserScript==/.test(txt)) throw new Error('下载到的不是用户脚本（没有 UserScript 头）');
       localStorage.setItem(PATCH_KEY, JSON.stringify({ v: latest, src: txt, at: Date.now() }));
@@ -3340,7 +3416,7 @@ function buildPurchaseRows(input) {
     var shown = VERSION;
     if (u && u.ok && u.latest) shown = VERSION + (u.latest !== VERSION ? ' → ' + u.latest : '（最新）');
     else if (u && u.ok === false) shown = VERSION + '（检查失败）';
-    return '<div class="ecl-row"><span class="k">版本</span><span class="v ecl-sub">' + esc('v' + shown) + '</span>'
+    return '<div class="ecl-row"><span class="k">版本</span><span class="v ecl-vernum">' + esc('v' + shown) + '</span>'
       + '<button data-act="updateCheck" class="ecl-btn sm">检查更新</button>'
       + '<button data-act="updateApply" class="ecl-btn sm">更新</button></div>';
     var txt = 'v' + VERSION;
@@ -4344,6 +4420,7 @@ function buildPurchaseRows(input) {
   async function autoRunOnce() {
     AUTO.running = true; AUTO.startedAt = autoNow(); AUTO.code = ''; AUTO.note = '';
     AUTO.trained = 0; AUTO.donated = 0; AUTO.foods = 0; AUTO.medics = 0; AUTO.claims = 0; AUTO.beats = 0;
+    AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
     try {
       autoMark('login');
       var sess = autoSessionBearer();
@@ -4441,6 +4518,36 @@ function buildPurchaseRows(input) {
           // 「没面包了 / 道具次数用完 / 医疗包不该动」不是故障，是这一轮自然跑完：
           // 用户点一次「开始」，脚本把能练的都练完，然后正常结束并报告。只有真异常才算错误码。
           var refCode = (ref && ref.code) || 'E_REFILL_FAILED';
+          // 2026-12-06 Human：自动补货 —— 练级中断是因为「没货」，不是「练完了」。
+          // 开关打开时先按性价比买一轮，买到了就继续练（同一轮最多试 2 次，避免刷单）。
+          var restockable = (refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_MEDIC_EXHAUSTED'
+            || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF' || refCode === 'E_BREAD_GAP_TOO_SMALL');
+          if (restockable && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true && (AUTO.restockTries || 0) < 2) {
+            AUTO.restockTries = (AUTO.restockTries || 0) + 1;
+            log('info', 'AUTO', '缺货中断（' + refCode + '）→ 自动补货第 ' + AUTO.restockTries + ' 次');
+            var rk = null;
+            try { rk = await autoRestockGuard('缺货自动补货'); } catch (e4) { rk = { ok: false, code: 'E_RESTOCK_ERR', msg: (e4 && e4.message) || '' }; }
+            var gotN = (rk && rk.bought) ? rk.bought.filter(function (b) { return b && b.done > 0; }).length : 0;
+            if (rk && rk.ok && gotN > 0) {
+              log('ok', 'AUTO', '自动补货买到 ' + gotN + ' 项，继续练');
+              state.supply = null;
+              try { donation = autoDonationPlan(await apiRead('/training/overview', { method: 'GET' }).catch(function () { return null; })); } catch (e5) { }
+              await autoSleep(AUTO.STEP_MS);
+              try { gu = await apiGetUser(); } catch (e6) { }
+              continue;
+            }
+            var whyNo = (rk && (rk.code || rk.msg)) || 'E_RESTOCK_UNKNOWN';
+            var shortTxt = '';
+            try {
+              var pl2 = state.supply || null;
+              if (pl2 && pl2.shortByCur) {
+                var sParts = [];
+                for (var sk in pl2.shortByCur) { if (pl2.shortByCur[sk] > 0) sParts.push(sk + ' 差 ' + fmtNum(pl2.shortByCur[sk])); }
+                if (sParts.length) shortTxt = '（币不够：' + sParts.join('、') + '；Gold ' + fmtNum(pl2.goldBal) + ' 可换汇）';
+              }
+            } catch (e7) { }
+            log('warn', 'AUTO', '自动补货没买到：' + whyNo + shortTxt + '，按原逻辑收尾（要继续练就点「补货」或把本金备足）');
+          }
           // #41：面包耗尽也是「这一轮自然跑完」，不是故障码（买前判的结论已写进 ref.buy）
           if (refCode === 'E_MEDIC_EXHAUSTED' || refCode === 'E_MEDIC_NOT_DUE' || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_SUPPLY_QTY_UNKNOWN' || refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF') {
             log('info', 'AUTO', '能量用完，本轮到此为止：' + ((ref && ref.note) || refCode));
@@ -4621,6 +4728,8 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-gold{color:#e3b341;font-weight:600;margin-left:6px;white-space:nowrap}',
       '#ecl-auto-panel .ecl-hintline{display:block;margin-top:1px;font-size:10.5px;line-height:1.35;color:#6f7a89}',
       '#ecl-auto-panel .ecl-sub{color:#6f7a89;font-size:12px}',
+      '#ecl-auto-panel .ecl-vernum{color:#e3b341;font-weight:700;font-size:13px;letter-spacing:.2px}',
+      '#ecl-auto-panel .ecl-vernum:hover{color:#ffd479}',
   '#ecl-auto-panel .ecl-row{font-size:13px}',
   '#ecl-auto-panel .ecl-row .k{font-size:12.5px}',
       '#ecl-auto-panel input[type=text],#ecl-auto-panel input[type=number]{background:#12151a;color:#d7dde5;border:1px solid #333a45;border-radius:5px;padding:1px 5px;font:inherit;width:6.5em;max-width:100%}',
