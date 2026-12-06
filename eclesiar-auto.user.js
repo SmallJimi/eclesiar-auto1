@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.2
+// @version      0.4.3
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.2';
+  var VERSION = '0.4.3';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3446,13 +3446,47 @@ function buildPurchaseRows(input) {
     });
   }
 
+  // 版本比较（只比点分数字）：>0 表示 a 更新
+  function cmpVer(a, b) {
+    var pa = String(a == null ? '' : a).split('.').map(function (x) { return Number(String(x).replace(/[^0-9]/g, '')) || 0; });
+    var pb = String(b == null ? '' : b).split('.').map(function (x) { return Number(String(x).replace(/[^0-9]/g, '')) || 0; });
+    var n = Math.max(pa.length, pb.length);
+    for (var i = 0; i < n; i++) {
+      var x = pa[i] || 0, y = pb[i] || 0;
+      if (x > y) return 1;
+      if (x < y) return -1;
+    }
+    return 0;
+  }
+  // 同源镜像：raw 的 CDN 有几分钟滞后，github.com/raw 与 jsDelivr 走不同缓存
+  function updateMirrors(base) {
+    var out = [base];
+    var m = /raw\.githubusercontent\.com\/([^\/]+)\/([^\/]+)\/([^\/]+)\/(.+)$/.exec(base);
+    if (m) {
+      out.push('https://github.com/' + m[1] + '/' + m[2] + '/raw/' + m[3] + '/' + m[4]);
+      out.push('https://cdn.jsdelivr.net/gh/' + m[1] + '/' + m[2] + '@' + m[3] + '/' + m[4]);
+    }
+    return out;
+  }
   async function checkUpdateNow(force) {
     var now = Date.now();
     if (!force && state.updateAt && (now - state.updateAt) < 21600000) return state.update || null;
     state.updateAt = now;
     var u = String((cfg && cfg.updateUrl) || UPDATE_URL);
     try {
-      var txtRaw = await httpGetText(u);
+      var urls = updateMirrors(u);
+      var txtRaw = '', picked = u, curBest = '';
+      for (var ui = 0; ui < urls.length; ui++) {
+        try {
+          var t1 = await httpGetText(urls[ui]);
+          var v1 = (String(t1 || '').replace(/^\uFEFF/, '').trim().match(/^\/\/\s*@version\s+([0-9A-Za-z_.-]+)/m) || [])[1] || '';
+          if (!v1) { if (!txtRaw) { txtRaw = t1; picked = urls[ui]; } continue; }
+          if (!curBest || cmpVer(v1, curBest) > 0) { curBest = v1; txtRaw = t1; picked = urls[ui]; }
+          // 不能一见「比本地新」就收工：raw 的滞后恰好会给出一个「新但不够新」的版本（实测 0.4.2 已推、raw 仍回 0.4.1），
+          // 所以三个源都问一遍，最后取版本最高的那个。
+        } catch (e0) { }
+      }
+      u = picked;
       // 2026-12-06 教训：清单用记事本另存会带 UTF-8 BOM，JSON.parse 会直接炸，先剥掉
       var txt = (txtRaw || '').replace(/^\uFEFF/, '').trim();
       if (!txt) throw new Error('清单内容为空');
