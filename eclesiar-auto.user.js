@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.16
+// @version      0.5.17
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.16';
+  var VERSION = '0.5.17';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3890,6 +3890,130 @@ function buildPurchaseRows(input) {
     }
     return best == null ? null : { price: best, cur: cur, curId: curId }; // curId 是钱包用的键（17=PLN / 1=Gold），cur 只是显示名
   }
+  // 2026-12-06 用户口径：不是「贵也照买」，而是拿「一个 Qx 的钱能买几个 Q1」来算值不值；
+  // 再跟历史价（脚本每次扫市场都记一笔，存在本地，保留 30 天）比，判断现在贵还是便宜。
+  // 服务端没有公开的历史价接口（/market/stock、/market/history 都 404），所以历史由脚本自己攒。
+  var PH_KEY = 'ecl:v1:ph';
+  var PH_MAX = 600;
+  function phLoad() {
+    try {
+      var raw = localStorage.getItem(PH_KEY);
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+  function phSave(arr) {
+    try {
+      var keep = arr.filter(function (x) { return x && isFinite(Number(x.t)); });
+      var cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+      keep = keep.filter(function (x) { return Number(x.t) >= cutoff; });
+      if (keep.length > PH_MAX) keep = keep.slice(keep.length - PH_MAX);
+      localStorage.setItem(PH_KEY, JSON.stringify(keep));
+    } catch (e) { }
+  }
+  function phRecord(offers, countryId) {
+    try {
+      var best = {};
+      var arr = offers || [];
+      for (var i = 0; i < arr.length; i++) {
+        var o = arr[i] || {};
+        var id = Number(o.item_id);
+        if (id < 2 || id > 6) continue;
+        var v = Number(o.value);
+        if (!isFinite(v) || v <= 0) continue;
+        var q = Number(o.quality) || (id - 1);
+        if (!best[q] || v < best[q]) best[q] = v;
+      }
+      var qs = Object.keys(best);
+      if (!qs.length) return null;
+      var rec = { t: Date.now(), c: Number(countryId) || 0 };
+      for (var k = 0; k < qs.length; k++) rec['q' + qs[k]] = best[qs[k]];
+      var all = phLoad();
+      var last = all[all.length - 1];
+      // 同一国家、10 分钟内不重复记；否则每 5 分钟一次扫描会把历史挤满
+      if (last && Number(last.c) === rec.c && (rec.t - Number(last.t)) < 10 * 60 * 1000) return null;
+      all.push(rec); phSave(all);
+      return rec;
+    } catch (e) { return null; }
+  }
+  function phMedian(q, days, countryId) {
+    var arr = phLoad();
+    var from = Date.now() - (Number(days) || 3) * 24 * 3600 * 1000;
+    var vals = [];
+    for (var i = 0; i < arr.length; i++) {
+      var r = arr[i] || {};
+      if (Number(r.t) < from) continue;
+      if (countryId && Number(r.c) && Number(r.c) !== Number(countryId)) continue;
+      var v = Number(r['q' + q]);
+      if (isFinite(v) && v > 0) vals.push(v);
+    }
+    if (!vals.length) return null;
+    vals.sort(function (a, b) { return a - b; });
+    var mid = Math.floor(vals.length / 2);
+    return vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+  }
+  function priceAdvice() {
+    var offers = state.p2Offers || [];
+    var out = { ok: false, rows: [], note: '' };
+    if (!offers.length) { out.note = '还没扫过市场'; return out; }
+    var best = {};
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i] || {};
+      var id = Number(o.item_id);
+      if (id < 2 || id > 6) continue;
+      var v = Number(o.value);
+      if (!isFinite(v) || v <= 0) continue;
+      var q = Number(o.quality) || (id - 1);
+      if (!best[q] || v < best[q]) best[q] = v;
+    }
+    var base = best[1];
+    if (!base) { out.note = '本国没有 Q1 报价，比不了'; return out; }
+    for (var q2 = 1; q2 <= 5; q2++) {
+      var px = best[q2];
+      if (px == null) { out.rows.push({ q: q2, cur: null, verdict: 'NO_STOCK' }); continue; }
+      var fund = fundUnits(px, base);            // 一个 Qx 的钱能买几个 Q1
+      var trainsEq = (fund || 0) * 1;            // 这些 Q1 当面包吃 = 多少次训练（Q1 一口 = 10 体力 = 1 次）
+      var curTrains = q2;                        // 一个 Qx 当面包吃 = q2 次训练（10*q2 体力）
+      var ratio = curTrains > 0 && trainsEq > 0 ? (curTrains / trainsEq) : null;
+      var med = phMedian(q2, 3, 0);
+      var vsHist = (med != null && med > 0) ? (px / med - 1) : null;
+      var verdict = 'NORMAL';
+      if (vsHist != null) verdict = vsHist > 0.15 ? 'EXPENSIVE' : (vsHist < -0.15 ? 'CHEAP' : 'NORMAL');
+      out.rows.push({
+        q: q2, cur: px, unitQ1: base, fund: fund,
+        trainsIfThis: curTrains, trainsIfQ1: trainsEq, ratio: ratio,
+        median3d: med, vsHist: vsHist, verdict: verdict,
+        perTrain: px / q2
+      });
+    }
+    out.ok = true;
+    return out;
+  }
+  function fundUnits(px, basePx) {
+    if (!isFinite(px) || !isFinite(basePx) || basePx <= 0) return null;
+    return Math.floor((px / basePx) * 10) / 10;
+  }
+  function priceAdviceHtml() {
+    var a = priceAdvice();
+    if (!a.ok) return '';
+    var bc = breadCfg();
+    var order = eatOrderQs();
+    var lines = [];
+    for (var i = 0; i < a.rows.length; i++) {
+      var r = a.rows[i];
+      if (r.verdict === 'NO_STOCK') continue;
+      var tag = r.verdict === 'EXPENSIVE' ? '偏贵' : (r.verdict === 'CHEAP' ? '偏便宜' : '正常');
+      var hist = r.median3d != null ? ('近 3 天中位 ' + fmtNum(r.median3d) + '，现在 ' + (r.vsHist > 0 ? '+' : '') + Math.round(r.vsHist * 100) + '%') : '还没有历史价';
+      lines.push('Q' + r.q + ' ' + fmtNum(r.cur) + '（' + tag + '；' + hist + '）· 这笔钱能买 ' + fmtNum(r.fund) + ' 个 Q1'
+        + '（Q1 当饭吃 ' + fmtNum(r.trainsIfQ1) + ' 次训练 vs 这个 Q' + r.q + ' 吃 ' + r.trainsIfThis + ' 次）');
+    }
+    if (!lines.length) return '';
+    var head = '<div class="ecl-row"><span class="k">价格判断</span><span class="v ecl-sub">' + esc('当前最便宜挂单 vs 近 3 天中位（历史由脚本每次扫市场记录）') + '</span></div>';
+    var body = lines.map(function (t) { return '<div class="ecl-row"><span class="v ecl-sub">' + esc(t) + '</span></div>'; }).join('');
+    var pick = (order && order.length) ? ('你填的吃面包顺序：' + order.map(function (q) { return 'Q' + q; }).join(' → ')) : '';
+    return head + body + (pick ? '<div class="ecl-row"><span class="v ecl-sub">' + esc(pick + '（按这个顺序吃，脚本不会自己换档）') + '</span></div>' : '');
+  }
+
   function eatOrderQs() {
     var bc = breadCfg();
     var a = Number(bc.breadQMin) || 5, b = Number(bc.breadQMax) || 3;
@@ -3908,6 +4032,7 @@ function buildPurchaseRows(input) {
         if (mk && Array.isArray(mk.offers) && mk.offers.length) {
           state.p2Offers = mk.offers;
           state.p2At = Date.now();
+    try { phRecord(state.p2Offers, (state.snapshot && state.snapshot.region && state.snapshot.region.country && state.snapshot.region.country.id) || 0); } catch (e) { }
           offers = mk.offers;
         }
       } catch (e) { /* 扫不到就照旧走「无报价」分支，不阻断补给计划 */ }
@@ -4260,7 +4385,8 @@ function buildPurchaseRows(input) {
     try { plan = await supplyBudgetCompute(); } catch (e) { return { ok: false, code: 'E_RESTOCK_PLAN_ERR', msg: (e && e.message) || '' }; }
     if (!plan || !plan.ok) return { ok: false, code: 'E_RESTOCK_NO_PLAN', msg: (plan && plan.code) || '' };
     var needs = plan.needs || [];
-    if (!needs.length) return { ok: true, code: 'E_RESTOCK_NO_NEED', bought: [] };
+    // 2026-12-06 用户口径：捐面包吃的是 Q1（每次 5 个），就算「吃」已经够，也要按体力潜力单独算 Q1 缺口。
+    // 所以这里不能因为 needs 为空就直接返回（原先就是这一行让「吃的够但捐的没了」永远不补货）。
     // ① 这一轮要补的面包（捐 Q1 优先，没有就按第一条的量估）—— 用它来比价
     var q1 = 0;
     for (var ni = 0; ni < needs.length; ni++) if (Number(needs[ni].itemId) === 2) q1 += Number(needs[ni].need) || 0;
@@ -4276,7 +4402,12 @@ function buildPurchaseRows(input) {
         + '（等 6 小时 +' + ep.slotsIn6h + ' 次、12 小时 +' + ep.slotsIn12h + ' 次、24 小时 +' + ep.slotsIn24h + ' 次）');
       if (ep.q1Short > 0) q1 = ep.q1Short;
     }
-    if (!q1) q1 = Number(needs[0].need) || 300;
+    var donateShort = (ep && ep.ok && Number(ep.q1Short) > 0) ? Number(ep.q1Short) : 0;
+    if (!needs.length && donateShort <= 0) return { ok: true, code: 'E_RESTOCK_NO_NEED', bought: [] };
+    if (!needs.length && donateShort > 0) {
+      log('info', 'SUPPLY', '吃的已经够，但捐面包还缺 ' + donateShort + ' 个 Q1：单独补一轮');
+    }
+    if (!q1) q1 = donateShort || Number(needs[0] && needs[0].need) || 300;
     // 没机票就只能本地买（用户口径：如果没机票则只能本地购买）
     var noTicket = !!(ep && ep.ok && !ep.ticketQ);
     if (noTicket) log('info', 'SUPPLY', '仓库里没有机票：这一轮只能在本国市场买 Q1');
@@ -4359,6 +4490,48 @@ function buildPurchaseRows(input) {
       }
     } catch (e) { }
     var r = await autoSupplyBuy(why || (AUTO.flew ? '到岸补货' : '自动补货'));
+    // 捐面包单独补：needs 里通常只有「吃」的项，捐的 Q1 得自己买一轮（用户口径 2026-12-06）
+    if (donateShort > 0 && !(plan.needs || []).some(function (x) { return Number(x.itemId) === 2; })) {
+      try {
+        var pk = await purchaseCheapest([2], donateShort, {});
+        // 钱不够就按余额缩量（换汇能换多少取决于金币，别下超额的买单）
+        try {
+          var walD = await readWalletNow();
+          var curD = Number((locInfo() || {}).currencyId) || 0;
+          var balD = Number(walD && walD[String(curD)]) || 0;
+          var unitD = pk && pk.ok && donateShort > 0 ? (Number(pk.costLocal) / donateShort) : 0;
+          if (unitD > 0) {
+            var allowD = Math.floor((balD * 0.98) / unitD);
+            if (allowD > 0 && allowD < donateShort) {
+              log('info', 'SUPPLY', '捐面包：当地余额只够买 ' + allowD + ' 个（要 ' + donateShort + ' 个），先买这些');
+              pk = await purchaseCheapest([2], allowD, {});
+            } else if (allowD <= 0) {
+              log('info', 'SUPPLY', '捐面包：当地余额为 0，先换汇再买');
+            }
+          }
+        } catch (e) { }
+        if (pk && pk.ok && pk.picks && pk.picks.length) {
+          var fu = await fundForLocalCost(pk.costLocal, '捐面包补 Q1');
+          var gotQ1 = 0, failQ1 = [];
+          for (var pi = 0; pi < pk.picks.length; pi++) {
+            var bt = await p2xBuy({ type: 2, itemId: 2, quality: 1, rate: pk.picks[pi].value, amount: pk.picks[pi].amount, offerId: pk.picks[pi].offerId, preBalance: null });
+            if (bt && bt.ok) gotQ1 += Number(pk.picks[pi].amount) || 0;
+            else failQ1.push((bt && bt.code) || '?');
+          }
+          if (gotQ1) {
+            log('ok', 'SUPPLY', '捐面包补货：买入 Q1×' + gotQ1 + '（花 ' + fmtNum(pk.costLocal) + ' 当地币）');
+            try { state.supply = null; } catch (e) { }
+            if (r && r.bought) r.bought.push({ label: '捐面包 Q1×' + gotQ1, done: gotQ1, spend: pk.costLocal });
+          } else {
+            log('warn', 'SUPPLY', '捐面包补货没成：' + (failQ1.join(',') || 'E_Q1_BUY_FAILED'));
+          }
+        } else {
+          log('warn', 'SUPPLY', '捐面包补货没成：' + ((pk && pk.code) || 'E_Q1_NO_STOCK'));
+        }
+      } catch (e) {
+        log('warn', 'SUPPLY', '捐面包补货异常：' + ((e && e.message) || ''));
+      }
+    }
     return r || { ok: false, code: 'E_RESTOCK_NO_RESULT' };
   }
 
@@ -4458,6 +4631,7 @@ function buildPurchaseRows(input) {
       if (p.unknown && p.unknown.length) html.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('未取到：' + p.unknown.join(' / ')) + '</span></div>');
     }
     html.push(xmHtml());
+    try { html.push(priceAdviceHtml()); } catch (e) { }
 
     html.push(dailyHtml());          // 每日 8 条：进度 + 默认打钩的开关
     // 2026-12-06 Human：默认自动补货已经开着，手动「补货」按钮藏起来（逻辑仍保留，debug 里还能调 supply.buy）
@@ -7687,7 +7861,10 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       for (var i = 0; i < offers.length; i++) {
         var o = offers[i];
         if (!o) continue;
-        if (String(o.item_id) !== String(intent.type)) continue;
+        var tid = String(o.item_id);
+        var tWant = String(intent.type);
+        if (tid !== tWant && tid !== String(intent.itemId)) continue;   // 2026-12-06 修：type 可能是 "food" 也可能是 item_id
+
         if (String(o.quality) !== String(intent.quality)) continue;
         if (isFinite(rate) && Number(o.value) > rate + 1e-9) continue;
         fills += Number(o.supply) || 0;
@@ -8457,6 +8634,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
+    price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
       restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
