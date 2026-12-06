@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.8
+// @version      0.5.9
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.8';
+  var VERSION = '0.5.9';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2161,6 +2161,16 @@ function buildPurchaseRows(input) {
       /* #161 界面精简：面板只剩「开始/停止」「导出日志」两个动作，另保留多号同 IP 的人工确认条 */
       if (act === 'expLog') { downloadLogFile(); }
       else if (act === 'autoRun') { autoToggle(); }
+      else if (act === 'resumeAfterCaptcha') {
+        // 人在页面过完 hCaptcha（页面自己会 POST /account/antibot），这里只负责清暂停 + 放锁 + 重开
+        try {
+          state.paused = false; state.pauseReason = '';
+          releaseRiskLock();
+          log('info', 'AUTO', '人工确认已过验证：清暂停、放风控锁，重新开跑');
+          scheduleRender();
+          if (!AUTO.running) autoToggle();
+        } catch (e) { log('warn', 'AUTO', '继续失败：' + ((e && e.message) || e)); }
+      }
       else if (act === 'logView') {
         cfg.ui = cfg.ui || {};
         cfg.ui.logView = true;
@@ -2307,6 +2317,12 @@ function buildPurchaseRows(input) {
           log('info', '国家', '所选国家 → ' + nm + '（新号点「入住」才生效）');
           return;
         }
+      if (k === 'autoResume') {
+        cfg.p1.autoResume = (t.checked === true);
+        saveCfg();
+        log('info', 'AUTO', cfg.p1.autoResume ? '自动续跑已开启：补给见底后按恢复时刻自动再来一轮' : '自动续跑已关闭：补给见底就停，等你手动点「开始」');
+        renderSafe(); return;
+      }
       if (k === 'autoRestock') {
         cfg.p1.bread.autoRestock = (t.checked === true);
         saveCfg();
@@ -2584,6 +2600,7 @@ function buildPurchaseRows(input) {
     { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
+    { k: 'autoResume', t: 'bool', label: '自动续跑', s: 1, hint: '补给见底（食物次数用完 / 没医疗包）时别一直停着：按服务端下一次恢复的时刻自动再来一轮（默认开）' },
     { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 },
     // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
     { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' },
@@ -4568,6 +4585,9 @@ function buildPurchaseRows(input) {
         '<button data-act="confirmIp" class="ecl-btn danger sm">我已确认，继续</button></div>';
     } else if (state.paused) {
       ipHtml += '<div class="ecl-alert">⚠ 已暂停：' + esc(state.pauseReason) + '</div>';
+      if (/406|hcaptcha|验证码|反爬/i.test(String(state.pauseReason || ''))) {
+        ipHtml += '<div class="ecl-row" style="justify-content:flex-end"><button data-act="resumeAfterCaptcha" class="ecl-btn">我已过验证 · 继续</button></div>';
+      }
     }
     ipBox.innerHTML = ipHtml;
 
@@ -4870,6 +4890,28 @@ function buildPurchaseRows(input) {
   function autoSleep(ms) { return new Promise(function (r) { setTimeout(r, Math.max(0, ms | 0)); }); }
   function autoMark(step, note) { AUTO.step = step; if (note) AUTO.note = note; renderSafe(); }
 
+  // 2026-12-06：食物次数/医疗包见底时不要就地躺平；按服务端给的恢复时刻排一次自动续跑。
+  async function autoResumeMaybe(code) {
+    if (!(cfg.p1 && cfg.p1.autoResume !== false)) return null;
+    if (!/E_(MEDIC_EXHAUSTED|BREAD_EXHAUSTED|SUPPLY_EXHAUSTED|BREAD_EAT_OFF)/.test(String(code || ''))) return null;
+    var waitS = 900;
+    try {
+      var u = await apiGetUser();
+      var fb = (u && u.energy_bars) || {};
+      var fr = Number(fb.food_next_regen_in);
+      if (isFinite(fr) && fr > 0) waitS = Math.min(3600, Math.max(90, fr + 30));
+    } catch (e) { }
+    if (!isFinite(waitS) || waitS < 90) waitS = 90;
+    log('info', 'AUTO', '补给见底：约 ' + Math.round(waitS / 60) + ' 分钟后自动再跑一轮（等食物次数恢复；不想自动续跑就在设置里关掉）');
+    if (AUTO.resumeTimer) clearTimeout(AUTO.resumeTimer);
+    AUTO.resumeTimer = setTimeout(function () {
+      AUTO.resumeTimer = null;
+      if (AUTO.running) return;
+      try { log('info', 'AUTO', '自动续跑：到点了，再试一轮'); autoToggle(); } catch (e) { }
+    }, waitS * 1000);
+    return waitS;
+  }
+
   // 停止：唯一收口。code 空表示正常跑完。
   function autoStop(code, note) {
     AUTO.running = false;
@@ -4885,6 +4927,11 @@ function buildPurchaseRows(input) {
     if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = null; }
     if (code) log('err', 'AUTO', '已停止：' + code + '　' + (note || ''));
     else log('ok', 'AUTO', '全流程跑完' + (note ? '：' + note : ''));
+    try {
+      var effCode = String(code || (AUTO.lastSoftStop || ''));
+      if (!effCode && /能量用完|没有医疗包|食物次数|food_limit/.test(String(note || ''))) effCode = 'E_MEDIC_EXHAUSTED';
+      autoResumeMaybe(effCode).catch(function () { });
+    } catch (e) { }
     // 收尾刷新快照：让面板数字跟真值同步（本轮 Lv8→Lv10 就因为没刷新一直显示旧值）
     try { probe('auto-end').catch(function () {}); } catch (e) { log('warn', 'AUTO', '收尾刷新快照失败：' + (e && e.message ? e.message : e)); }
     renderSafe();
@@ -5465,6 +5512,7 @@ function buildPurchaseRows(input) {
     AUTO.running = true; AUTO.startedAt = autoNow(); AUTO.code = ''; AUTO.note = '';
     AUTO.trained = 0; AUTO.donated = 0; AUTO.foods = 0; AUTO.medics = 0; AUTO.claims = 0; AUTO.beats = 0;
     AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
+    AUTO.lastSoftStop = '';  // 2026-12-06 每轮开头清掉上一次的软停原因
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
           AUTO.questActed = false; // 2026-12-06 战役动作：每轮最多做一次
     try {
@@ -5601,6 +5649,7 @@ function buildPurchaseRows(input) {
           // #41：面包耗尽也是「这一轮自然跑完」，不是故障码（买前判的结论已写进 ref.buy）
           if (refCode === 'E_MEDIC_EXHAUSTED' || refCode === 'E_MEDIC_NOT_DUE' || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_SUPPLY_QTY_UNKNOWN' || refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF') {
             log('info', 'AUTO', '能量用完，本轮到此为止：' + ((ref && ref.note) || refCode));
+            AUTO.lastSoftStop = refCode;   // 2026-12-06：软停原因留下来，自动续跑要靠它
             stopped = null;
             break;
           }
@@ -5628,6 +5677,8 @@ function buildPurchaseRows(input) {
               log('ok', 'QUEST', '战役#' + qb.quest.id + '：买到 ' + qb.bought + ' 件（花 ' + fmtNum(qb.spent) + ' 本币），进度 ' + ((qb.progress && qb.progress.current) || '?') + '/' + qb.quest.value);
             } else if (qb && qb.quest) {
               log('info', 'QUEST', '战役#' + qb.quest.id + ' 这轮没买成：' + (qb.code || 'unknown'));
+            } else if (qb) {
+              log('info', 'QUEST', '战役这轮没有可自动做的格子：' + (qb.code || 'unknown') + (qb.note ? '（' + qb.note + '）' : ''));
             }
           }
         } catch (e) { }
