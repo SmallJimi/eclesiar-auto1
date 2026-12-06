@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.50
+// @version      0.5.52
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.50';
+  var VERSION = '0.5.52';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5828,18 +5828,20 @@ function buildPurchaseRows(input) {
     //   ⇒ 平时只显示本地版本；只有手动点过检查（u.manual）才把远端版本摆出来，
     //     并按「远端比本地新 / 一样 / 反而旧（CDN 滞后）」三种情况分开写。
     var shown = VERSION;
+    var vsub = '';
     if (u && u.manual) {
-      if (u.ok === false) shown = VERSION + '（检查失败，可再点一次）';
+      if (u.ok === false) vsub = '检查失败（网络/代理拦了 raw），可再点一次';
       else if (u.ok && u.latest) {
         var dv = cmpVer(u.latest, VERSION);
-        if (dv > 0) shown = VERSION + ' → 新版 ' + u.latest;
-        else if (dv === 0) shown = VERSION + '（已是最新）';
-        else shown = VERSION + '（远端还停在 ' + u.latest + '，CDN 没跟上）';
+        if (dv > 0) vsub = '有新版本 ' + u.latest + '（点「更新」就下下来）';
+        else if (dv === 0) vsub = '已是最新';
+        else vsub = '远端还停在 ' + u.latest + '（raw 的 CDN 没跟上，本地这版更新）';
       }
     }
     return '<div class="ecl-row"><span class="k">版本</span><span class="v ecl-vernum">' + esc('v' + shown) + '</span>'
       + '<button data-act="updateCheck" class="ecl-btn sm">检查更新</button>'
-      + '<button data-act="updateApply" class="ecl-btn sm">更新</button></div>';
+      + '<button data-act="updateApply" class="ecl-btn sm">更新</button></div>'
+      + (vsub ? ('<div class="ecl-row"><span class="v ecl-sub">' + esc(vsub) + '</span></div>') : '');
     var txt = 'v' + VERSION;
     if (u && u.ok && u.latest && u.latest !== VERSION) txt += ' · 有新版 ' + u.latest;
     else if (u && u.ok) txt += ' · 已是最新';
