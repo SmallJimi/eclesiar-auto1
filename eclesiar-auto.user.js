@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.5
+// @version      0.4.6
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.5';
+  var VERSION = '0.4.6';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -1169,6 +1169,8 @@
     // 2026-12-06 Human：任务开关打开时开机就自己扫一遍（不再摆「扫任务」按钮）
     setTimeout(function () {
       try { if (!(cfg.ui && cfg.ui.questAuto === false)) questScan(false).catch(function () {}); } catch (e) { }
+      // 2026-12-06 Human 第 4 条：每日 8 条也开机就读一次，默认打钩
+      try { if (!(cfg.ui && cfg.ui.dailyAuto === false)) dailyScan(true).catch(function () {}); } catch (e) { }
     }, 2500);
   }
 
@@ -2544,6 +2546,20 @@ function buildPurchaseRows(input) {
     }
     return best == null ? null : { perE: best, q: bestQ };
   }
+  // 2026-12-06：仓库里已有的机票要先算进来（领的 10 张 Q5 票不用再买，票价 0）
+  var ticketInvCache = { at: 0, map: null };
+  async function ticketInvCount(force) {
+    if (!force && ticketInvCache.map && Date.now() - ticketInvCache.at < 120000) return ticketInvCache.map;
+    var map = {};
+    try {
+      var inv = await apiInventory();
+      var tks = inv.tickets || [];
+      for (var i = 0; i < tks.length; i++) { var q = Number(tks[i].quality); map[q] = (map[q] || 0) + (Number(tks[i].amount) || 0); }
+    } catch (e) { }
+    ticketInvCache = { at: Date.now(), map: map };
+    return map;
+  }
+
   // 机票选档（2026-12-06 Human：只在 Q5/Q4/Q3 里选，Q1/Q2 耗体力太狠；仓库没票时本国买一张也要算）
   async function tripPlanFor(countryId, curId) {
     var maxE = Number(state.snapshot && state.snapshot.maxEnergy) || 600;
@@ -2551,13 +2567,17 @@ function buildPurchaseRows(input) {
     var rows = [];
     var bestRow = null;
     var qs = parseTicketQs();
+    var invTk = null;
+    try { invTk = await ticketInvCount(); } catch (e) { invTk = null; }
     for (var i = 0; i < qs.length; i++) {
       var q = qs[i];
       var pct = TICKET_ENERGY_PCT[q] != null ? TICKET_ENERGY_PCT[q] : 0;
       var energy = maxE * pct;
       var energyGold = eg ? eg.perE * energy : null;
       var ticketGold = null, ticketLocal = null, stock = 0;
-      if (countryId) {
+      // 仓库里已有这一档票 → 票价 0（票是之前领/买的，飞行只花体力）
+      if (invTk && Number(invTk[q]) > 0) { ticketGold = 0; ticketLocal = 0; stock = Number(invTk[q]); }
+      else if (countryId) {
         var mo = await xmMinOffer(countryId, 14, q);
         if (mo.best && mo.best.value != null) {
           var rate = await fxRateFor(mo.best.curId || curId);
@@ -4886,6 +4906,7 @@ function buildPurchaseRows(input) {
       } else {
         // 2026-12-06 Human：开关打开就默认扫一遍并领掉已完成的，不再需要点按钮
         try { qr = await questScan(true); if (qr && qr.claimed) AUTO.claims += qr.claimed; } catch (e) { log('warn', '任务', '扫/领失败（继续跑）：' + ((e && e.message) || e)); }
+        try { if (!(cfg.ui && cfg.ui.dailyAuto === false)) await dailyScan(true); } catch (e) { }
       }
 
       var note = '训练 ' + AUTO.trained + ' 次／面包 ' + AUTO.foods + ' 个／医疗包 ' + AUTO.medics + ' 个／领奖 ' + AUTO.claims + ' 个';
