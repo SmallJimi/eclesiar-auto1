@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.4.9
+// @version      0.5.0
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.4.9';
+  var VERSION = '0.5.0';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3332,11 +3332,17 @@ function buildPurchaseRows(input) {
     }
 
     // 3) 缺口 → 报价 → 成本（黄金口径，与 Human「黄金用于买面包/机票」一致）
+    // 2026-12-06 Human：补货不是一个总开关，而是设置里三个细分开关：
+    //   breadBuyWhenEmpty = 买「吃」的面包；buyQ1AfterTrain = 捐完补买 Q1；autoBuyTicket = 买机票。
+    //   这里按开关裁剪 items —— 否则设置里取消勾选，自动补货照样下单，就成了两处打架的口径。
+    var bc3 = breadCfg();
+    var buyEat = bc3.breadBuyWhenEmpty === true;
+    var buyQ1 = bc3.buyQ1AfterTrain === true;
     var items = [];
     var q1Short = (q1DonateTimes == null || trainsAtCap == null) ? null
       : Math.max(0, trainsAtCap * DONATE_Q1_PER_TRAIN - (stock[1] === null ? 0 : stock[1]));
     var cost = 0, costUnknown = false;
-    if (q1Short != null && q1Short > 0) {
+    if (q1Short != null && q1Short > 0 && buyQ1) {
       var p1 = marketMinPrice(offers, 2, 1);
       if (p1) { items.push({ label: '捐面包 Q1×' + q1Short, price: p1.price, cur: p1.cur, sub: p1.price * q1Short, itemId: 2, q: 1, need: q1Short, curId: p1.curId }); cost += p1.price * q1Short; }
       else { costUnknown = true; items.push({ label: '捐面包 Q1×' + q1Short + '（无报价）', sub: null }); }
@@ -3345,6 +3351,7 @@ function buildPurchaseRows(input) {
       for (var q2 = 1; q2 <= 5; q2++) {
         var needN = eatsNeed[q2], haveN = eatsHave[q2];
         if (!needN) continue;
+        if (!buyEat) continue;   // 2026-12-06：面包自动购买关着 ⇒ 吃的这批不进预算、也不会下单
         var miss = (haveN === null || haveN === undefined) ? null : (needN - haveN);
         if (miss != null && miss <= 0) continue;
         var pm = marketMinPrice(offers, breadItemId(q2), q2);
@@ -3417,12 +3424,15 @@ function buildPurchaseRows(input) {
     plan.rows.push('库存：Q1 ' + (stock[1] == null ? '?' : stock[1]) + '（够捐 ' + (q1DonateTimes == null ? '?' : q1DonateTimes) + ' 次）'
       + ' · 面包 Q2/Q3/Q4/Q5 ' + [2, 3, 4, 5].map(function (x) { return stock[x] == null ? '?' : stock[x]; }).join('/')
       + ' · 机票 ' + (tickets == null ? '?' : tickets) + ' 张');
+    plan.rows.push('购买开关：吃面包' + (buyEat ? '开' : '关') + ' · 捐完补Q1' + (buyQ1 ? '开' : '关') + ' · 机票' + (autoTicket ? '开' : '关'));
     if (items.length) {
       plan.rows.push('要买：' + items.map(function (it) {
         return it.label + (it.sub == null ? '' : ' ≈ ' + fmtNum(it.sub) + ' ' + (it.cur || ''));
       }).join(' + '));
     } else if (gap != null) {
-      plan.rows.push('要买：无（现有库存已够把体力补到上限并配捐）');
+      plan.rows.push((!buyEat && !buyQ1)
+        ? '要买：无（两个面包购买开关都关着，脚本不会自动下单）'
+        : '要买：无（现有库存已够把体力补到上限并配捐）');
     }
     var curTxt = [];
     for (var ck2 in costCur) {
@@ -4952,7 +4962,11 @@ function buildPurchaseRows(input) {
           // 开关打开时先按性价比买一轮，买到了就继续练（同一轮最多试 2 次，避免刷单）。
           var restockable = (refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_MEDIC_EXHAUSTED'
             || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF' || refCode === 'E_BREAD_GAP_TOO_SMALL');
-          if (restockable && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true && (AUTO.restockTries || 0) < 2) {
+          // 2026-12-06 Human：autoRestock 只是「缺货时要不要自动跑补货流程」的总闸，
+          //   真正买什么由设置里三个细分开关决定；三个都关着就别再空转两轮了。
+          var buyAny = !!(cfg.p1 && cfg.p1.bread && (cfg.p1.bread.breadBuyWhenEmpty === true
+            || cfg.p1.bread.buyQ1AfterTrain === true || cfg.p1.bread.autoBuyTicket === true));
+          if (restockable && buyAny && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true && (AUTO.restockTries || 0) < 2) {
             AUTO.restockTries = (AUTO.restockTries || 0) + 1;
             log('info', 'AUTO', '缺货中断（' + refCode + '）→ 自动补货第 ' + AUTO.restockTries + ' 次');
             var rk = null;
