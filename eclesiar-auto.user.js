@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动练级
 // @namespace    https://dsh.local/userscript/eclesiar-auto
-// @version      0.5.15
+// @version      0.5.16
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.15';
+  var VERSION = '0.5.16';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2312,6 +2312,15 @@ function buildPurchaseRows(input) {
         log('info', '兑换码', '已记下 ' + promoParse(String(t.value || '')).length + ' 个码，点「领兑换码」去领');
         renderSafe(); return;
       }
+      if (k === 'homeCountryText') {
+        var rc = resolveCountry(String(t.value || ''));
+        if (!rc.ok) { log('warn', '国家', '没认出这个国家（' + rc.code + '）：' + (rc.input || '') + '；可填中文名、英文名或国家 id'); return; }
+        cfg.p1.homeCountry = rc.id;
+        cfg.p1.homeCountryText = String(t.value || '').trim();
+        saveCfg();
+        log('ok', '国家', '识别到 ' + rc.name + '（id ' + rc.id + '，按' + (rc.by === 'id' ? ' id ' : (rc.by === 'fuzzy' ? '模糊匹配' : '名字匹配')) + '）');
+        renderSafe(); return;
+      }
       if (k === 'homeCountry') {
           var cid = Number(t.value);
           if (!(cid > 0)) { log('warn', '国家', '选的国家 id 不对：' + t.value); return; }
@@ -2434,6 +2443,80 @@ function buildPurchaseRows(input) {
   // 选国家的真接口（站点原文）：gn("/setup/country",{method:"POST",...,body:new URLSearchParams({country_id:String(t)})})
   //   新号 region=null 时才该调；已经有国家的人要换国，走游戏「公民身份」页，脚本不擅自换。
   var TUT_TOTAL = 8;
+  // 2026-12-06 用户要求：国家可以直接手填中文或英文，脚本自己识别
+  var COUNTRY_ALIAS = {
+    '中国': 'China', 'china': 'China', 'cn': 'China',
+    '波兰': 'Poland', 'poland': 'Poland', 'pl': 'Poland',
+    '美国': 'United States', 'united states': 'United States', 'usa': 'United States', 'us': 'United States', 'america': 'United States',
+    '英国': 'United Kingdom', 'uk': 'United Kingdom', 'united kingdom': 'United Kingdom', 'britain': 'United Kingdom',
+    '法国': 'France', 'france': 'France', 'fr': 'France',
+    '德国': 'Germany', 'germany': 'Germany', 'de': 'Germany',
+    '俄罗斯': 'Russia', 'russia': 'Russia', 'ru': 'Russia',
+    '日本': 'Japan', 'japan': 'Japan', 'jp': 'Japan',
+    '韩国': 'Korea', 'korea': 'Korea', 'south korea': 'Korea', 'kr': 'Korea',
+    '印度': 'India', 'india': 'India',
+    '巴西': 'Brazil', 'brazil': 'Brazil',
+    '土耳其': 'Turkey', 'turkey': 'Turkey',
+    '乌克兰': 'Ukraine', 'ukraine': 'Ukraine',
+    '罗马尼亚': 'Romania', 'romania': 'Romania',
+    '保加利亚': 'Bulgaria', 'bulgaria': 'Bulgaria',
+    '捷克': 'Czechia', 'czechia': 'Czechia', 'czech republic': 'Czechia',
+    '西班牙': 'Spain', 'spain': 'Spain',
+    '意大利': 'Italy', 'italy': 'Italy',
+    '荷兰': 'Netherlands', 'netherlands': 'Netherlands', 'holland': 'Netherlands',
+    '比利时': 'Belgium', 'belgium': 'Belgium',
+    '瑞典': 'Sweden', 'sweden': 'Sweden',
+    '挪威': 'Norway', 'norway': 'Norway',
+    '芬兰': 'Finland', 'finland': 'Finland',
+    '丹麦': 'Denmark', 'denmark': 'Denmark',
+    '奥地利': 'Austria', 'austria': 'Austria',
+    '瑞士': 'Switzerland', 'switzerland': 'Switzerland',
+    '葡萄牙': 'Portugal', 'portugal': 'Portugal',
+    '希腊': 'Greece', 'greece': 'Greece',
+    '阿根廷': 'Argentina', 'argentina': 'Argentina',
+    '墨西哥': 'Mexico', 'mexico': 'Mexico',
+    '加拿大': 'Canada', 'canada': 'Canada',
+    '澳大利亚': 'Australia', 'australia': 'Australia',
+    '泰国': 'Thailand', 'thailand': 'Thailand',
+    '越南': 'Vietnam', 'vietnam': 'Vietnam',
+    '新加坡': 'Singapore', 'singapore': 'Singapore',
+    '马来西亚': 'Malaysia', 'malaysia': 'Malaysia',
+    '印度尼西亚': 'Indonesia', 'indonesia': 'Indonesia',
+    '克罗地亚': 'Croatia', 'croatia': 'Croatia',
+    '塞尔维亚': 'Serbia', 'serbia': 'Serbia',
+    '匈牙利': 'Hungary', 'hungary': 'Hungary',
+    '斯洛伐克': 'Slovakia', 'slovakia': 'Slovakia',
+    '立陶宛': 'Lithuania', 'lithuania': 'Lithuania',
+    '拉脱维亚': 'Latvia', 'latvia': 'Latvia',
+    '爱沙尼亚': 'Estonia', 'estonia': 'Estonia',
+    '白俄罗斯': 'Belarus', 'belarus': 'Belarus',
+    '波斯尼亚': 'Bosnia and Herzegovina', 'bosnia': 'Bosnia and Herzegovina'
+  };
+  function resolveCountry(text) {
+    var raw = String(text == null ? '' : text).trim();
+    if (!raw) return { ok: false, code: 'E_COUNTRY_EMPTY' };
+    var asNum = Number(raw);
+    if (isFinite(asNum) && asNum > 0 && String(Math.round(asNum)) === raw.replace(/^0+/, '')) {
+      var byId = null;
+      var list0 = (xmCache && xmCache.countries) || [];
+      for (var i0 = 0; i0 < list0.length; i0++) if (Number(list0[i0].id) === asNum) { byId = list0[i0]; break; }
+      if (byId) return { ok: true, id: byId.id, name: byId.name, by: 'id' };
+    }
+    var low = raw.toLowerCase();
+    var alias = COUNTRY_ALIAS[low] || COUNTRY_ALIAS[raw];
+    var target = String(alias || raw).toLowerCase();
+    var list = (xmCache && xmCache.countries) || [];
+    var exact = null, loose = null;
+    for (var i = 0; i < list.length; i++) {
+      var nm = String(list[i].name || '').toLowerCase();
+      if (nm === target) { exact = list[i]; break; }
+      if (!loose && (nm.indexOf(target) >= 0 || target.indexOf(nm) >= 0)) loose = list[i];
+    }
+    var hit = exact || loose;
+    if (hit) return { ok: true, id: hit.id, name: hit.name, by: exact ? 'name' : 'fuzzy', input: raw };
+    return { ok: false, code: 'E_COUNTRY_NOT_FOUND', input: raw, tried: target };
+  }
+
   function homeCountryId() {
     var v = Number(cfg.p1 && cfg.p1.homeCountry);
     if (v > 0) return v;
@@ -2613,6 +2696,7 @@ function buildPurchaseRows(input) {
     // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
     { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' },
     // 2026-12-06 Human：国家交给用户自己选（新号还没国家时，点「入住」直接调 /setup/country）
+    { k: 'homeCountryText', t: 'text', label: '国家（手填）', s: 1, hint: '填中文或英文都行（中国 / China / 43），脚本自己识别；填完点下面「用这个名字」或直接点「入住」。留空就用「国家」下拉框选的那个。' },
     { k: 'homeCountry', t: 'dynenum', label: '国家', s: 1, hint: '选好的存本地，默认 Poland / PLN。新号（还没国家）点「入住」即生效；已经有国家的人换国要去游戏「公民身份」页，脚本不擅自换。' },
     // 2026-12-06 Human：新手教程也测 —— 主区显示「第 N/8 步」+「推进 / 跳过」
     { k: 'tut', t: 'tut', label: '新手教程', s: 0, hint: '' }
@@ -4087,13 +4171,26 @@ function buildPurchaseRows(input) {
     var foods = invFoodByQuality(inv);
     var resets = invCountAny(inv, EnergyPlanConst.FOOD_RESET);
     var medic = invCountAny(inv, EnergyPlanConst.MEDIC);
-    // 吃面包：质量高的先吃（同样一口，Q5 = 50 体力最划算），受当日食物次数限制
+    // 吃面包：严格按用户填的品质顺序（不是脚本自选「性价比最高档」），受食物次数上限约束
     var cap = slots + resets * 10;
     var eatEnergy = 0, eatUsed = 0, perQ = {};
-    for (var q = 5; q >= 1; q--) {
+    var order = [];
+    try { order = eatOrderQs(); } catch (e) { order = [5, 4, 3, 2, 1]; }
+    for (var oi = 0; oi < order.length; oi++) {
+      var q = Number(order[oi]);
+      if (!(q >= 1 && q <= 5)) continue;
       var take = Math.min(foods[q], cap - eatUsed);
       if (take > 0) { eatUsed += take; perQ[q] = take; eatEnergy += take * q * EnergyPlanConst.PER_Q; }
       if (eatUsed >= cap) break;
+    }
+    // 食物次数是「每 food_regen_period 秒回 1 次」（真机 2700 秒 = 45 分钟），不是每天固定 10 次
+    var regenPeriod = Number(bars && bars.food_regen_period) || 2700;
+    var nextIn = Number(bars && bars.food_next_regen_in);
+    if (!isFinite(nextIn) || nextIn < 0) nextIn = regenPeriod;
+    function slotsAfter(hours) {
+      var hSec = Math.max(0, Number(hours) || 0) * 3600;
+      if (hSec <= nextIn) return 0;
+      return 1 + Math.floor((hSec - nextIn) / regenPeriod);
     }
     // 医疗包 = 每次回满上限（真机描述原文），吃到只剩一点时用最划算，这里按满额算上界
     var medicEnergy = maxE > 0 ? medic * maxE : 0;
@@ -4107,8 +4204,55 @@ function buildPurchaseRows(input) {
       ok: true, energy: E, maxEnergy: maxE, foodSlots: slots, resets: resets,
       foods: foods, eatUsed: eatUsed, perQ: perQ, eatEnergy: eatEnergy,
       medic: medic, medicEnergy: medicEnergy, totalEnergy: totalEnergy, trains: trains,
-      q1Need: q1Need, q1Have: q1Have, q1Short: q1Short, ticketQ: tk.q, ticketN: tk.n
+      q1Need: q1Need, q1Have: q1Have, q1Short: q1Short, ticketQ: tk.q, ticketN: tk.n,
+      eatOrder: order, regenPeriodSec: regenPeriod, nextRegenInSec: nextIn,
+      slotsAfter: slotsAfter,
+      slotsIn6h: slotsAfter(6), slotsIn12h: slotsAfter(12), slotsIn24h: slotsAfter(24)
     };
+  }
+
+  // 2026-12-06 用户口径：新手战场只在 10 级及以前、本地随时能打；10 级之后的真实战场要飞过去，含机票成本
+  var WAR_NEWBIE_MAX_LEVEL = 10;
+  async function warSummary() {
+    try {
+      var r = await apiRead('/war/summary', { method: 'GET' });
+      return { ok: true, data: r && r.data };
+    } catch (e) { return { ok: false, code: 'E_WAR_SUMMARY', err: (e && e.message) || String(e) }; }
+  }
+  async function warList(scopeAll) {
+    try {
+      var p = scopeAll ? '/war/declarations?scope=all' : '/war/declarations';
+      var r = await apiRead(p, { method: 'GET' });
+      var arr = (r && Array.isArray(r.data)) ? r.data : [];
+      return { ok: true, rows: arr };
+    } catch (e) { return { ok: false, code: 'E_WAR_LIST', err: (e && e.message) || String(e) }; }
+  }
+  function warGate() {
+    var lv = Number((state.snapshot && state.snapshot.level) || 0);
+    var local = lv > 0 && lv <= WAR_NEWBIE_MAX_LEVEL;
+    return {
+      ok: true, level: lv, newbieLocal: local,
+      code: local ? 'E_WAR_NEWBIE_LOCAL' : 'E_WAR_REAL_NEEDS_TRAVEL',
+      note: local
+        ? '等级 ' + lv + ' ≤ ' + WAR_NEWBIE_MAX_LEVEL + '：新手战场本地就能打，不用机票'
+        : '等级 ' + lv + ' > ' + WAR_NEWBIE_MAX_LEVEL + '：真实战场要飞过去（机票 + 耗能都要算进成本）'
+    };
+  }
+  async function warFight(roundId, side, weaponId) {
+    if (!roundId) return { ok: false, code: 'E_WAR_NO_ROUND' };
+    if (cfg.p1 && cfg.p1.liveWrites !== true) return { ok: false, code: 'E_WAR_DRYRUN' };
+    try { await ensureActivity(); } catch (e) { }
+    var form = { round_id: String(roundId), side: String(side || 'attacker') };
+    if (weaponId != null) form.weapon_id = String(weaponId);
+    var r = await apiWrite('/war/fight', { method: 'POST', form: form });
+    return { ok: !!(r && r.code === 200), code: (r && r.code === 200) ? 'E_WAR_FIGHT_OK' : 'E_WAR_FIGHT_FAIL', resp: r };
+  }
+  async function warNew(regionId) {
+    if (!regionId) return { ok: false, code: 'E_WAR_NO_REGION' };
+    if (cfg.p1 && cfg.p1.liveWrites !== true) return { ok: false, code: 'E_WAR_DRYRUN' };
+    try { await ensureActivity(); } catch (e) { }
+    var r = await apiWrite('/war/new', { method: 'POST', form: { region_id: String(regionId) } });
+    return { ok: !!(r && r.code === 200), code: (r && r.code === 200) ? 'E_WAR_NEW_OK' : 'E_WAR_NEW_FAIL', resp: r };
   }
 
   async function autoRestockGuard(why) {
@@ -4128,6 +4272,8 @@ function buildPurchaseRows(input) {
         + ' · 吃面包 ' + ep.eatUsed + ' 口（Q5×' + (ep.perQ[5] || 0) + ' Q4×' + (ep.perQ[4] || 0) + ' …）= +' + fmtNum(ep.eatEnergy)
         + ' · 医疗包 ' + ep.medic + ' 个 = +' + fmtNum(ep.medicEnergy)
         + ' ⇒ 能练 ' + ep.trains + ' 次，需 Q1×' + ep.q1Need + '（现有 ' + ep.q1Have + '，缺 ' + ep.q1Short + '）');
+      log('info', 'SUPPLY', '食物次数：现在 ' + ep.foodSlots + ' 次，每 ' + Math.round(ep.regenPeriodSec / 60) + ' 分钟回 1 次'
+        + '（等 6 小时 +' + ep.slotsIn6h + ' 次、12 小时 +' + ep.slotsIn12h + ' 次、24 小时 +' + ep.slotsIn24h + ' 次）');
       if (ep.q1Short > 0) q1 = ep.q1Short;
     }
     if (!q1) q1 = Number(needs[0].need) || 300;
@@ -5815,8 +5961,13 @@ function buildPurchaseRows(input) {
           var softW = Number(cfg.p1 && cfg.p1.writesSoftCap);
           if (!isFinite(softW) || softW <= 0) softW = 55;
           if (AUTO.writes >= softW) {
-            var waitMin = 20;
-            log('warn', 'AUTO', '写预算见底（已写 ' + AUTO.writes + ' 次，软上限 ' + softW + '）：先停 ' + waitMin + ' 分钟再续，避开 406');
+            // 2026-12-06 用户：20 分钟等太久 ⇒ 改成递减退避：第 1 次只等 3 分钟，之后 8 分钟，再之后 20 分钟
+            var stopKey = 'ecl:v1:wstop:' + new Date().toISOString().slice(0, 10);
+            var stopN = 0;
+            try { stopN = Number(localStorage.getItem(stopKey) || 0) || 0; } catch (e) { stopN = 0; }
+            var waitMin = stopN <= 0 ? 3 : (stopN === 1 ? 8 : 20);
+            try { localStorage.setItem(stopKey, String(stopN + 1)); } catch (e) { }
+            log('warn', 'AUTO', '写预算见底（已写 ' + AUTO.writes + ' 次，软上限 ' + softW + '）：先停 ' + waitMin + ' 分钟再续（今天第 ' + (stopN + 1) + ' 次停手）');
             if (AUTO.resumeTimer) { clearTimeout(AUTO.resumeTimer); AUTO.resumeTimer = null; }
             AUTO.resumeTimer = setTimeout(function () {
               AUTO.resumeTimer = null;
@@ -8305,7 +8456,8 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     p0: { buyWeapon: questBuyWeapon, buyByType: questBuyByType, purchase: purchaseCheapest, fund: fundForLocalCost, loc: locInfo, refreshLoc: refreshLoc, wallet: readWalletNow },
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
-    country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml },
+    country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
+    war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
       restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
