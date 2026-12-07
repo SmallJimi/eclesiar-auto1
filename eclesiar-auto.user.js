@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.64
+// @version      0.6.0
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.64';
+  var VERSION = '0.6.0';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2186,6 +2186,7 @@ function buildPurchaseRows(input) {
       /* #161 界面精简：面板只剩「开始/停止」「导出日志」两个动作，另保留多号同 IP 的人工确认条 */
       if (act === 'expLog') { downloadLogFile(); }
       else if (act === 'autoRun') { autoToggle(); }
+      else if (act === 'alertAck') { alertAckStop(); }
       else if (act === 'antibotOpen') {
         antibotOpen().catch(function (e) { log('warn', 'AUTO', String((e && e.message) || e)); });
       }
@@ -6381,9 +6382,10 @@ function buildPurchaseRows(input) {
         '<button data-act="confirmIp" class="ecl-btn danger sm">我已确认，继续</button></div>';
     } else if (state.paused) {
       ipHtml += '<div class="ecl-alert">⚠ 已暂停：' + esc(state.pauseReason) + '</div>';
+      ipHtml += '<div class="ecl-row" style="justify-content:flex-end"><button data-act="alertAck" class="ecl-btn danger sm">我知道了（停闪）</button></div>';
       if (/406|hcaptcha|验证码|反爬/i.test(String(state.pauseReason || ''))) {
         state.antibotNeeded = true;
-        ipHtml += '<div class="ecl-row" style="justify-content:flex-end;gap:6px"><button data-act="antibotOpen" class="ecl-btn">过验证（勾一下）</button><button data-act="resumeAfterCaptcha" class="ecl-btn">我已过验证 · 继续</button></div>';
+        ipHtml += '<div class="ecl-row" style="justify-content:flex-end;gap:6px"><button data-act="antibotOpen" class="ecl-btn">过验证（勾一下）</button><button data-act="resumeAfterCaptcha" class="ecl-btn">我已过验证 · 继续</button><button data-act="alertAck" class="ecl-btn danger sm">我知道了</button></div>';
         ipHtml += '<div id="ecl-antibot" style="margin:6px 0 2px"></div>';
       }
     }
@@ -6733,8 +6735,18 @@ function buildPurchaseRows(input) {
       });
     } catch (e) { }
   }
+  // 2026-12-07 Human：报警要闪（能看见），但用户点「我知道了」就停闪，原因继续留在面板上。
+  function alertAckStop() {
+    try {
+      state.alertAcked = true;
+      if (el.root) el.root.classList.remove('ecl-alerting');
+      if (state._titleBase) { document.title = state._titleBase; state._titleBase = ''; }
+      log('info', '面板', '报警已确认：闪烁停止（问题还在：' + (state.pauseReason || '需要你手动处理一次人机验证') + '）');
+      renderSafe();
+    } catch (e) { }
+  }
   function eclAlert406(msg) {
-    try { state.need406 = true; state.need406at = Date.now(); } catch (e) { }
+    try { state.need406 = true; state.need406at = Date.now(); state.alertAcked = false; } catch (e) { }
     try { if (el.root) el.root.classList.add('ecl-alerting'); } catch (e) { }
     try { if (!state._titleBase) state._titleBase = String(document.title || ''); document.title = '⚠ 要过人机验证 · ' + state._titleBase; } catch (e) { }
     try { eclBeep(); } catch (e) { }
@@ -6773,6 +6785,9 @@ function buildPurchaseRows(input) {
     E_SUPPLY_EXHAUSTED: ['补给耗尽：面包和医疗包都没了', '同上：买面包 / 放宽档位 / 用肾上腺素重置次数 / 等自然恢复'],
     E_REFILL_FAILED: ['补能没成功（吃了也没把体力顶上去）', '看日志里「补能」那几行，多半是档位或开关问题，改完再点「开始」'],
     E_BREAD_EAT_OFF: ['吃面包这条链是关着的，体力见底也不会吃', '设置里打开「体力不足就吃」'],
+    E_MEDIC_OFF: ['设置里取消了「使用医疗包」', '想用就勾上「使用医疗包」；不想用就保持关闭，脚本只靠面包与自然恢复'],
+    E_FOOD_SLOTS_ZERO: ['今天能吃的次数用完了（每 45 分钟才回 1 次）', '勾上「使用肾上腺素」可立刻重置次数；或者等一会儿再点「开始」，脚本也会自己续跑'],
+    E_BREAD_NO_EDIBLE_IN_RANGE: ['设置里那几档面包库存都是 0', '放宽「吃面包顺序」的档位，或在「购买用来吃的面包」里换档'],
     E_BREAD_GAP_TOO_SMALL: ['体力缺口太小，按规则不值得吃一口', '正常现象：等体力掉下去自然会吃；想更积极就把「吃面包顺序」往下放'],
     E_MAX_LEVEL: ['到等级上限了，服务端不再给经验', '不是故障，可以停在这里；等上限放开或换号'],
     E_NET_ERROR: ['网络/代理断了，请求没到服务器', '检查 VPN/代理通不通，刷新页面再点「开始」'],
@@ -6829,7 +6844,7 @@ function buildPurchaseRows(input) {
       log('info', 'AUTO', '停止代码 ' + code + (note ? '　' + note : ''));
     }
     else {
-      var sr2 = stopWhyGuess(AUTO.lastSoftStop, note);
+      var sr2 = AUTO.lastSoftStop ? (STOP_WHY[AUTO.lastSoftStop] || null) : null;
       log('ok', 'AUTO', '全流程跑完' + (note ? '：' + note : ''));
       if (sr2) { log('warn', 'AUTO', '本轮是补给见底收的尾：' + sr2[0]); log('info', 'AUTO', '怎么办：' + sr2[1]); }
     }
@@ -7405,6 +7420,9 @@ function buildPurchaseRows(input) {
     var eatOn = (bc.eatWhenNoEnergy === true);
     var candAll = eatOn ? breadCandidates(inv, bc) : { ok: false, code: 'E_BREAD_EAT_OFF' };
     var rangeTotal = candAll.ok ? candAll.rangeTotal : null;
+    // 2026-12-07 Human：面包 / 医疗包 / 肾上腺素 任何一样用完都不该直接停 —— 面包侧的真实原因留下来，
+    //   交给主循环「先扫市场」的分支处理；医疗包关掉时更不能拿 E_MEDIC_OFF 当停手理由。
+    var eatFailCode = candAll.ok ? (rangeTotal === 0 ? 'E_BREAD_EXHAUSTED' : null) : (candAll.code || 'E_BREAD_NO_EDIBLE_IN_RANGE');
 
     // 面包耗尽（卡面⑤ 的三种停手之一）：区间内一份可吃的都没有、医疗包也没有 ⇒ 落记录 + 走买前判，然后停手
     if (eatOn && candAll.ok && rangeTotal === 0 && medicN <= 0) {
@@ -7468,7 +7486,12 @@ function buildPurchaseRows(input) {
     if (isFinite(bars.itemLeft) && bars.itemLeft <= 0) {
       return { ok: false, code: 'E_MEDIC_EXHAUSTED', note: '每日道具次数已用完（' + bars.itemLeft + '/' + bars.itemMax + '）' };
     }
-    if (mcOff) return { ok: false, code: 'E_MEDIC_OFF', note: '设置里取消了「使用医疗包」：这一轮不用它，只靠面包和自然恢复' };
+    if (mcOff) {
+      if (Number(bars.foodLimit) <= 0) {
+        return { ok: false, code: 'E_FOOD_SLOTS_ZERO', itemsUseCalls: 0, note: '食物次数用完了（' + bars.foodLimit + '/' + bars.foodLimitMax + '）：等每 45 分钟回 1 次，或在设置里勾上「使用肾上腺素」立刻重置' };
+      }
+      return { ok: false, code: (eatFailCode || 'E_MEDIC_OFF'), needRestock: true, itemsUseCalls: 0, note: '设置里取消了「使用医疗包」：不吃药，只靠面包 + 自然恢复' };
+    }
     var cn = medicN;
     if (cn === 0) return { ok: false, code: 'E_MEDIC_EXHAUSTED', note: '仓库里没有医疗包（itemid ' + AUTO.MEDIC_ITEMID + '；不在表内 = 0，不再试发）' };
 
@@ -7536,7 +7559,8 @@ function buildPurchaseRows(input) {
       try { var gr = await goldRunOnce(); } catch (e) { }
       return autoStop('E_GOLD_MODE_ONLY', '当前是赚金币模式（练级模式已停用）：只算挖矿/快递的收益与机票成本，不训练');
     }
-    AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 2 次，防刷单
+    AUTO.restockTries = 0;   // 2026-12-06 自动补货：每轮最多补 3 次（0.6.0 起改成先扫市场）
+    AUTO.autoOffTried = false;  // 2026-12-07：医疗包/肾上腺素用完自动关开关，每轮只判一次
     AUTO.lastSoftStop = '';  // 2026-12-06 每轮开头清掉上一次的软停原因
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
     AUTO.writes = 0;         // 写请求计数每轮清零
@@ -7712,14 +7736,17 @@ function buildPurchaseRows(input) {
           // 2026-12-06 Human：自动补货 —— 练级中断是因为「没货」，不是「练完了」。
           // 开关打开时先按性价比买一轮，买到了就继续练（同一轮最多试 2 次，避免刷单）。
           var restockable = (refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_MEDIC_EXHAUSTED'
-            || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF' || refCode === 'E_BREAD_GAP_TOO_SMALL');
+            || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF' || refCode === 'E_BREAD_GAP_TOO_SMALL'
+            || refCode === 'E_MEDIC_OFF' || refCode === 'E_BREAD_NO_EDIBLE_IN_RANGE');
           // 2026-12-06 Human：autoRestock 只是「缺货时要不要自动跑补货流程」的总闸，
           //   真正买什么由设置里三个细分开关决定；三个都关着就别再空转两轮了。
           var buyAny = !!(cfg.p1 && cfg.p1.bread && (cfg.p1.bread.breadBuyWhenEmpty === true
             || cfg.p1.bread.buyQ1AfterTrain === true || cfg.p1.bread.autoBuyTicket === true));
-          if (restockable && buyAny && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true && (AUTO.restockTries || 0) < 2) {
+          // 2026-12-07 Human：面包/医疗包/肾上腺素用完不该直接停 —— 先进扫市场购买流程。
+          if (restockable && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoRestock === true && (AUTO.restockTries || 0) < 3) {
             AUTO.restockTries = (AUTO.restockTries || 0) + 1;
-            log('info', 'AUTO', '缺货中断（' + refCode + '）→ 自动补货第 ' + AUTO.restockTries + ' 次');
+            log('info', 'AUTO', '补给见底（' + refCode + '）→ 先扫市场看能不能买到（第 ' + AUTO.restockTries + '/3 次）');
+            if (!buyAny) log('info', 'AUTO', '三个购买开关都关着：这轮只扫价不下单（要我买就把「面包自动购买 / 捐完补买Q1 / 自动买机票」打开一个）');
             var rk = null;
             try { rk = await autoRestockGuard('缺货自动补货'); } catch (e4) { rk = { ok: false, code: 'E_RESTOCK_ERR', msg: (e4 && e4.message) || '' }; }
             var gotN = (rk && rk.bought) ? rk.bought.filter(function (b) { return b && b.done > 0; }).length : 0;
@@ -7741,7 +7768,26 @@ function buildPurchaseRows(input) {
                 if (sParts.length) shortTxt = '（币不够：' + sParts.join('、') + '；Gold ' + fmtNum(pl2.goldBal) + ' 可换汇）';
               }
             } catch (e7) { }
-            log('warn', 'AUTO', '自动补货没买到：' + whyNo + shortTxt + '，按原逻辑收尾（要继续练就点「补货」或把本金备足）');
+            log('warn', 'AUTO', '扫市场没买到：' + whyNo + shortTxt);
+          }
+          // 2026-12-07 Human：医疗包 / 肾上腺素在市场上买不到（只有掉落和兑换码），
+          //   所以别把它当停机理由 —— 用完就自动改成「不使用」，继续用面包 + 自然恢复。
+          if ((refCode === 'E_MEDIC_EXHAUSTED' || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_REFILL_FAILED') && !AUTO.autoOffTried) {
+            try {
+              var inv2 = await apiRead('/account/inventory', { method: 'GET' }).catch(function () { return null; });
+              var mv2 = inv2 ? invCountAny(inv2, EnergyPlanConst.MEDIC) : 0;
+              var av2 = inv2 ? invCountAny(inv2, EnergyPlanConst.FOOD_RESET_ADREN) : 0;
+              var turned = [];
+              if (medicUseOn() && !(mv2 > 0)) { cfg.p1.useMedic = false; turned.push('医疗包'); }
+              if (adrenUseOn() && !(av2 > 0)) { cfg.p1.useAdren = false; turned.push('肾上腺素'); }
+              if (turned.length) {
+                AUTO.autoOffTried = true; saveCfg();
+                log('warn', 'AUTO', '仓库里没有' + turned.join('、') + '（市场买不到）：本轮自动改成「不使用」，继续用面包 + 自然恢复');
+                state.supply = null;
+                await autoSleep(AUTO.STEP_MS);
+                continue;
+              }
+            } catch (e8) { }
           }
           // #41：面包耗尽也是「这一轮自然跑完」，不是故障码（买前判的结论已写进 ref.buy）
           if (refCode === 'E_MEDIC_EXHAUSTED' || refCode === 'E_MEDIC_NOT_DUE' || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_SUPPLY_QTY_UNKNOWN' || refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF') {
@@ -10188,6 +10234,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
     mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne },
       antibot: { open: antibotOpen, post: antibotPost },
+    alert: { ack: alertAckStop, on: eclAlert406, off: eclAlert406Clear },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
