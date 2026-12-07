@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.9
+// @version      0.6.10
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.9';
+  var VERSION = '0.6.10';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3900,15 +3900,22 @@ function buildPurchaseRows(input) {
     var tkDiff = (r.tkDiff == null) ? (tkPart - ourTk) : Number(r.tkDiff);
     var txt = '#' + (r.id != null ? r.id : idx) + ' ' + (r.originName || '?') + ' → ' + (r.destName || '?') + ' · 报酬 ' + fmtNum(r.pay) + ' G';
     txt += (r.tkq ? ('（含 Q' + r.tkq + ' 票补 ' + fmtNum(tkPart) + ' G，按均价）') : '（不含票补）');
-    if (r.legQ == null && !(Number(r.ourTripGold || 0) > 0)) {
-      txt += ' · 出发国不用飞（人就在' + (r.originName || '出发国') + '）· 交货那段按 ' + (r.haveGrantQ ? ('接单送的 Q' + r.tkq + ' 票') : ('库存里最便宜的 Q' + (r.cheapQ || r.tkq || '?') + ' 票')) + ' 算（票钱由票补覆盖）';
-    } else if (ourTk > 0 || tkPart > 0) {
-      txt += ' · 我方票 ' + fmtNum(ourTk) + ' G';
-      if (tkDiff > 0.0005) txt += '（比均价省 ' + fmtNum(tkDiff) + ' G，算利润）';
-      else if (tkDiff < -0.0005) txt += '（比均价贵 ' + fmtNum(-tkDiff) + ' G，算我们补贴）';
-      else txt += '（跟均价持平）';
+    if (r.legQ == null) {
+      txt += ' · 出发国不用飞（人就在' + (r.originName || '出发国') + '）';
     } else {
-      txt += ' · 两张票都是接单/交货时送的，机票成本 0';
+      txt += ' · 飞过去 ' + fmtNum(r.originGold) + ' G（Q' + (r.legQ || '?') + ' 票）';
+    }
+    if (r.destGold != null) {
+      txt += ' · 交货段 ' + fmtNum(r.destGold) + ' G（' + (r.destStock ? ('库存 Q' + (r.destQ || '?')) : ('市场买 Q' + (r.destQ || '?'))) + ' 票）';
+    } else {
+      txt += ' · 交货段成本算不出';
+    }
+    if (r.tkq && Number(r.destGold || 0) > 0 && r.haveGrantQ) txt += '（这段虽然会送票，票也有市价，照市价算）';
+    if (ourTk > 0 || tkPart > 0) {
+      txt += ' · 我方票合计 ' + fmtNum(ourTk) + ' G';
+      if (tkDiff > 0.0005) txt += '（比票补均价省 ' + fmtNum(tkDiff) + ' G，算利润）';
+      else if (tkDiff < -0.0005) txt += '（比票补均价贵 ' + fmtNum(-tkDiff) + ' G，算我们补贴）';
+      else txt += '（跟票补均价持平）';
     }
     if (Number(r.ourEnergy || 0) > 0) txt += ' · 耗能折 ' + fmtNum(r.ourEnergy) + ' G';
     if (r.net == null || r.costKnown === false) {
@@ -3964,17 +3971,26 @@ function buildPurchaseRows(input) {
             } else { tripErr = (tc && tc.code) || 'E_TRIP'; }
           } catch (e) { tripErr = 'ERR'; }
         }
-        // 接了单还要再飞交货国；两段都算进成本（第二段从出发国起飞，这里用「从当前位置到交货国」作上界）
-        var tripToDestTk = 0, tripToDestEn = 0;
+        // 2026-12-07 Human：快递是两步（先到出发国接单，再接单后飞交货国交货）。
+        //   接单会送一张同档票，但那张票同样有市价（等于我们自己少了一张能卖的票），
+        //   所以交货那一段也按「库存里能用的最便宜一档（买票则按市场价）」计价，不能当 0。
+        var tripToDestTk = 0, tripToDestEn = 0, tripToDestQ = null, tripToDestStock = false, tripDestErr = null;
         if (destId) {
-          try { var td = await tripCostTo(destId); if (td && td.ok) { tripToDest = Number(td.totalGold || 0); tripToDestTk = Number(td.ticketGold || 0) || 0; tripToDestEn = Number(td.energyGold || 0) || 0; } } catch (e) { }
-        }
-        // 接单会送一张同档机票（acceptance.tickets），交货那段不用自己买；
-        // 只有「先飞到出发国」这一段要自己掏钱；没送票（tkq 为空）时才把交货段也算进来
-        var extraDest = (tkq ? 0 : Number(tripToDest || 0));
-        var extraDestTk = (tkq ? 0 : Number(tripToDestTk || 0));
-        var extraDestEn = (tkq ? 0 : Number(tripToDestEn || 0));
-        ourTrip = (Number(tripToOrigin || 0) + extraDest);
+          try {
+            var tcd = await cheapLegCost(destId, cargoTkQ);
+            if (tcd && tcd.ok) {
+              tripToDest = Number(tcd.totalGold || 0);
+              tripToDestTk = Number(tcd.ticketGold || 0) || 0;
+              tripToDestEn = Number(tcd.energyGold || 0) || 0;
+              tripToDestQ = Number(tcd.q || 0) || null;
+              tripToDestStock = !!tcd.fromStock;
+            } else { tripDestErr = (tcd && tcd.code) || 'E_TRIP_DEST'; }
+          } catch (e) { tripDestErr = 'ERR'; }
+        } else { tripDestErr = 'E_TRIP_DEST_ID'; }
+        var extraDest = (tripToDest == null ? null : Number(tripToDest));
+        var extraDestTk = Number(tripToDestTk || 0);
+        var extraDestEn = Number(tripToDestEn || 0);
+        ourTrip = (Number(tripToOrigin || 0) + Number(extraDest == null ? 0 : extraDest));
         // 票补 vs 我方实付：差价决定这块是我们赚还是我们贴
         var tkPart = Number(tkGold || 0) || 0;
         var ourTk = Number(tripToOriginTk || 0) + Number(extraDestTk || 0);
@@ -3990,12 +4006,15 @@ function buildPurchaseRows(input) {
         var cheapQ = null;
         if (tkInv2) { for (var qx = 1; qx <= 5; qx++) { if (Number(tkInv2[qx] || 0) > 0) { cheapQ = qx; break; } } }
         var needFly = !!(originId && (!hereId || Number(originId) !== Number(hereId)));
-        var costKnown = (!tripErr) && (!needFly || tripToOrigin != null);
+        var costKnown = (!tripErr) && (!tripDestErr) && (!needFly || tripToOrigin != null) && (extraDest != null);
         if (needFly && tripToOrigin == null && !tripErr) tripErr = 'E_LEG_UNKNOWN';
+        if (tripDestErr) tripErr = tripDestErr;
+        if (destId && extraDest == null && !tripDestErr) tripDestErr = 'E_LEG_DEST_UNKNOWN';
         var net = costKnown ? (pay - ourTrip) : null;
         var worth = costKnown && net != null && net > 0.05;
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
-          tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: tkDiff, legQ: tripToOriginQ, dbgOriginId: originId, dbgDestId: destId, dbgHereId: hereId, dbgNeedFly: needFly, haveGrantQ: haveGrantQ, cheapQ: cheapQ,
+          tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: tkDiff, legQ: tripToOriginQ,
+          originGold: (tripToOrigin == null ? null : Number(tripToOrigin)), destGold: extraDest, destQ: tripToDestQ, destStock: tripToDestStock, dbgOriginId: originId, dbgDestId: destId, dbgHereId: hereId, dbgNeedFly: needFly, haveGrantQ: haveGrantQ, cheapQ: cheapQ,
           ourTripGold: ourTrip, tripErr: tripErr, costKnown: costKnown, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
           destId: destId, destName: (m.destination && m.destination.name) || '',
           itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: worth });
