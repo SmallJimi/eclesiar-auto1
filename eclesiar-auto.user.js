@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.53
+// @version      0.5.56
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.53';
+  var VERSION = '0.5.56';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2402,6 +2402,9 @@ function buildPurchaseRows(input) {
       if (!k) return;
       var row = null;
       for (var i = 0; i < BREAD_PANEL_ROWS.length; i++) { if (BREAD_PANEL_ROWS[i].k === k) { row = BREAD_PANEL_ROWS[i]; break; } }
+      // 2026-12-07：qdirbuy 一行里有 buyQMin / buyQMax 两个子控件，k 不等于行 key，
+      // 必须在这里补一个占位 row，否则下面直接 return（真的踩过：改了没反应）
+      if (!row && (k === 'buyQMin' || k === 'buyQMax')) row = { k: 'buyQList', t: 'qdirbuy' };
       if (!row) return;
       if (!cfg.p1) cfg.p1 = {};
       if (!cfg.p1.bread) cfg.p1.bread = {};
@@ -2434,16 +2437,8 @@ function buildPurchaseRows(input) {
         render();
         return;
       }
-      if (k === 'mode') {
-        cfg.ui = cfg.ui || {};
-        cfg.ui.mode = /赚/.test(String(t.value)) ? 'gold' : 'level';
-        try { cfg.p1.bread.mode = String(t.value); } catch (e) { }
-        saveCfg();
-        log('info', '模式', '切到「' + String(t.value) + '」');
-        if (/赚/.test(String(t.value))) { goldRunOnce().catch(function () { }); }
-        render();
-        return;
-      }
+      // 2026-12-06 Human：设置里的「模式」行已删除（与主界面两个模式按钮重复，切换走按钮）
+
       if (k === 'mineShiftLegacy') {
         try { cfg.p1.bread.mineShift = String(t.value); } catch (e) { }
         saveCfg(); render(); return;
@@ -2512,6 +2507,18 @@ function buildPurchaseRows(input) {
         log('info', '面包', '吃面包顺序 → 先 Q' + a + '，再按 ' + (a > b ? '降' : '升') + '序到 Q' + b);
         saveCfg(); renderSafe(); return;
       }
+      if (k === 'buyQMin' || k === 'buyQMax') {
+        var bone = String(t.value).match(/[1-5]/);
+        if (!bone) { log('warn', '面包', '要填 1-5 的数字：' + t.value); renderSafe(); return; }
+        var blo2 = Number(cfg.p1.bread.buyQMin) || 5, bhi2 = Number(cfg.p1.bread.buyQMax) || 4;
+        cfg.p1.bread[k] = Number(bone[0]);
+        blo2 = Number(cfg.p1.bread.buyQMin) || 5; bhi2 = Number(cfg.p1.bread.buyQMax) || 4;
+        var list = [], st = blo2 > bhi2 ? -1 : 1;
+        for (var bq = blo2; ; bq += st) { list.push(bq); if (bq === bhi2) break; if (list.length > 5) break; }
+        cfg.p1.bread.buyQList = list.join(',');
+        log('info', '面包', '买面包的档位 → 先 Q' + blo2 + '，再按 ' + (blo2 > bhi2 ? '降' : '升') + '序到 Q' + bhi2);
+        saveCfg(); renderSafe(); return;
+      }
       if (row.t === 'qtext') {
         if (k === 'ticketQs') {
           var tq = String(t.value).match(/[3-5]/g) || [];
@@ -2524,7 +2531,7 @@ function buildPurchaseRows(input) {
         }
         var qs = breadBuyQs({ buyQList: String(t.value) });
         cfg.p1.bread.buyQList = qs.join(',');
-        log('info', '面包', '买吃的面包 Q 档位 → ' + (qs.length ? qs.map(function (x) { return 'Q' + x; }).join(' → ') : '（空）'));
+        log('info', '面包', '购买用来吃的面包 → ' + (qs.length ? qs.map(function (x) { return 'Q' + x; }).join(' → ') : '（空）'));
         saveCfg(); renderSafe(); return;
       }
       if (k === 'breadDonate') {
@@ -2829,7 +2836,7 @@ function buildPurchaseRows(input) {
     { k: 'eatWhenNoEnergy', t: 'bool', label: '体力不足就吃', s: 1, hint: '默认训练到 ' + (Number(DEFAULTS && DEFAULTS.p1 && DEFAULTS.p1.eatBelowEnergy) || 10) + ' 体力以下才吃（一次训练 -10，10 以下就练不动了）' },
     { k: 'breadDonate', t: 'bool', label: '训练自动捐面包', s: 1, hint: '每次捐 5 个 Q1，经验 2 → 4（真机实测：training_path=donation）' },
     { k: 'breadBuyWhenEmpty', t: 'bool', label: '面包自动购买开关', s: 1 },
-    { k: 'buyQList', t: 'qtext', label: '买吃的面包 Q', s: 1, hint: '只买"吃"的那批（捐的 Q1 由训练捐赠自己买）；按顺序给优先级，如 5,4 → 先 Q5 没货再 Q4' },
+    { k: 'buyQList', t: 'qdirbuy', label: '购买用来吃的面包', s: 1, hint: '两个格子各填一个 1-5 的数字，和上面「吃面包顺序」同一套写法（5→3 = 先买 Q5，没货再买 Q4、Q3；3→3 只买 Q3）。只买"吃"的那批，捐的 Q1 由训练捐赠自己买' },
     { k: 'buyQ1AfterTrain', t: 'bool', label: '捐完补买Q1面包', s: 1 },
     // 2026-12-06 真机样本纠正了口径：市场挂单是**本地币**（PLN，currency 17），买 20 个 Q1 的回执是
     // currencyUsedId:17 / currencyUsed:1.7 —— Gold（wallet 1）是另一个口袋，不会被市场价格直接扣。
@@ -2838,7 +2845,6 @@ function buildPurchaseRows(input) {
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '每日任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '每日任务优先': '每日任务优先（先把每日 8 条做完再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线；选「每日任务优先」时开跑前先把每日任务/领奖/战役买装备做完（都不吃体力），再练光体力' },
-    { k: 'mode', t: 'enum', label: '模式', s: 1, opts: ['练级模式', '赚金币模式'], labs: { '练级模式': '练级模式（训练升级）', '赚金币模式': '赚金币模式（挖金矿 + 快递）' }, hint: '两个模式二选一：练级模式练体力升级；赚金币模式赚钱（挖金矿 1h/2h、快递任务，都按机票成本算是否值得）。切换后主面板只显示对应内容' },
     { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量）。到点按递减退避续跑：第 1 次停 3 分钟、第 2 次 8 分钟、之后每次 20 分钟' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
@@ -5897,6 +5903,12 @@ function buildPurchaseRows(input) {
         ctrl = '<input type="text" data-bread="ticketQMin" value="' + esc(String(tlo)) + '" style="width:2.6em" maxlength="1" inputmode="numeric" aria-label="机票优先哪档">'
           + '<span style="margin:0 4px;color:#9aa4b2">→</span>'
           + '<input type="text" data-bread="ticketQMax" value="' + esc(String(thi)) + '" style="width:2.6em" maxlength="1" inputmode="numeric" aria-label="机票最后哪档">';
+      } else if (r.t === 'qdirbuy') {
+        var bqs = String((bc.buyQList != null && bc.buyQList !== '') ? bc.buyQList : String(bc.buyQ == null ? 5 : bc.buyQ)).split(/[,\s]+/).filter(function (x) { return /[1-5]/.test(x); });
+        var blo = Number(bqs[0]) || 5, bhi = Number(bqs[bqs.length - 1]) || 4;
+        ctrl = '<input type="text" data-bread="buyQMin" value="' + esc(String(blo)) + '" style="width:2.6em" maxlength="1" inputmode="numeric" aria-label="先买哪档">'
+          + '<span style="margin:0 4px;color:#9aa4b2">→</span>'
+          + '<input type="text" data-bread="buyQMax" value="' + esc(String(bhi)) + '" style="width:2.6em" maxlength="1" inputmode="numeric" aria-label="最低买到哪档">';
       } else if (r.t === 'qtext') {
         ctrl = '<input type="text" data-bread="' + r.k + '" value="' + esc(String((bc.buyQList != null && bc.buyQList !== '') ? bc.buyQList : (bc.buyQ == null ? '' : bc.buyQ))) + '" style="width:6.5em" placeholder="5,4">';
       } else if (r.t === 'bool' && r.k === 'breadDonate') {
