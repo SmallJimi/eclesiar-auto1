@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.61
+// @version      0.5.64
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.61';
+  var VERSION = '0.5.64';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -6748,6 +6748,68 @@ function buildPurchaseRows(input) {
       if (state._titleBase) { document.title = state._titleBase; state._titleBase = ''; }
     } catch (e) { }
   }
+  // 2026-12-07 Human：停下来的原因要让人看得懂、能自己处理完再点「开始」。
+  // 表里每条 = [因为什么停, 怎么解决]；命中不了的按 note 关键词兜底，最后才是通用提示。
+  var STOP_WHY = {
+    E_ANTIBOT_406: ['账号触发人机验证（406），服务端拒绝一切写请求', '点面板红条上的「过验证（勾一下）」，或在游戏页面手动过一次 hCaptcha，然后点「开始」继续'],
+    E_PAUSED: ['遇到需要人工介入的风控状态，已自动暂停', '按面板红条提示处理（多半是验证码或 IP 被拦），然后点「开始」'],
+    E_TOKEN_EXPIRED_401: ['登录凭证过期了（401）', '刷新这个网页、重新登录游戏，再点「开始」'],
+    E_FORBIDDEN_403: ['服务端拒绝访问（403），通常是这个出口 IP 被游戏拉黑了', '换个节点再刷新页面；脚本也会自己尝试换节点'],
+    E_RATE_LIMITED_429: ['请求太密被限流（429）', '等 1–2 分钟再点「开始」，脚本本身有退避'],
+    E_GOLD_MODE_ON: ['切到了赚金币模式，练级模式按「二选一」自动让位', '把赚金币页的开关关掉，再点「开始」练级'],
+    E_GOLD_MODE_ONLY: ['当前是赚金币模式：只算快递/机票，不训练', '切回练级模式再点「开始」'],
+    E_LOGIN_REQUIRED: ['这个网页没有登录态（脚本不代登录）', '先在这个网页登录游戏，再点「开始」'],
+    E_NO_ENERGY_BARS: ['服务端回包缺 energy_bars，判不出体力上限', '刷新页面重进再点「开始」；连着出现就「日志 → 导出」发我'],
+    E_ALLOC_MANUAL: ['设置里选了「自己加点（点数留着）」，脚本不投点', '这不是故障：你自己加点，或把属性点下拉改回某一项让脚本投'],
+    E_ALLOC_UNVERIFIED: ['属性点投下去后回读不到结果', '刷新页面重进再点「开始」；或在设置里改成「自己加点」'],
+    E_ALLOC_POINTS_UNKNOWN: ['回包没给未分配点数，判不出要不要投', '刷新页面重进再点「开始」'],
+    E_ALLOC_CAP_UNKNOWN: ['投点前读不到体力上限，没敢投', '刷新页面重进再点「开始」'],
+    E_LIVE_NOT_IMPLEMENTED: ['当前构建没开真实写入（只读模式）', '设置里打开「真实写入」，再点「开始」'],
+    E_WRITE_SOFT_CAP: ['本轮写次数到了软上限（防止过早撞 406）', '等一会儿或过完验证再点「开始」'],
+    E_WRITE_BUDGET_REACHED: ['本轮写预算用完', '点「开始」再来一轮（脚本也会自己排续跑）'],
+    E_WRITE_FAILURE_LIMIT: ['连续写失败太多，主动停手', '看前面的 err 日志定位；修好再点「开始」'],
+    E_MEDIC_EXHAUSTED: ['补给用完：面包吃完，医疗包也没有（医疗包市场买不到，只能掉落/兑换码）', '等食物次数自然恢复（每 45 分钟 +1），或把「吃面包顺序」放宽到有货的档位；勾上「使用肾上腺素」可以立刻重置次数'],
+    E_BREAD_EXHAUSTED: ['补给耗尽：设置里选的那几档面包吃完了，医疗包也没有', '打开「面包自动购买」、或把「买面包档位」放宽；也可勾「使用肾上腺素」重置次数'],
+    E_SUPPLY_EXHAUSTED: ['补给耗尽：面包和医疗包都没了', '同上：买面包 / 放宽档位 / 用肾上腺素重置次数 / 等自然恢复'],
+    E_REFILL_FAILED: ['补能没成功（吃了也没把体力顶上去）', '看日志里「补能」那几行，多半是档位或开关问题，改完再点「开始」'],
+    E_BREAD_EAT_OFF: ['吃面包这条链是关着的，体力见底也不会吃', '设置里打开「体力不足就吃」'],
+    E_BREAD_GAP_TOO_SMALL: ['体力缺口太小，按规则不值得吃一口', '正常现象：等体力掉下去自然会吃；想更积极就把「吃面包顺序」往下放'],
+    E_MAX_LEVEL: ['到等级上限了，服务端不再给经验', '不是故障，可以停在这里；等上限放开或换号'],
+    E_NET_ERROR: ['网络/代理断了，请求没到服务器', '检查 VPN/代理通不通，刷新页面再点「开始」'],
+    E_UI_NO_REQUEST: ['点页面按钮没发出请求，退回接口也没成功', '刷新页面重进再点「开始」；反复出现就导出日志发我'],
+    E_UI_NO_BUTTON: ['页面上找不到对应按钮（页面结构可能变了）', '刷新页面重进；仍不行就导出日志发我'],
+    E_STOPPED_BY_USER: ['你自己点的停止', '点「开始」就继续'],
+    E_RESTOCK_ERR: ['自动补货这一步报错了', '看「补货」相关日志；钱/币不够就先换汇或攒金币，再点「开始」'],
+    E_Q1_BUY_FAILED: ['补捐面包的 Q1 没买到（币不够或市场没货）', '攒点金币/当地币，或等市场有挂单再点「开始」'],
+    E_FX_BUY_FAILED: ['金币换当地币失败（余额或盘口不够）', '攒金币或稍后重试；脚本会按余额缩量重试一次'],
+    E_SUPPLY_QTY_UNKNOWN: ['库存形状判不出，没敢发写请求', '刷新页面重进；仍不行就导出日志发我'],
+    E_API_418: ['服务端返回 418（被识别成机器人）', '换节点、过验证后再点「开始」'],
+    E_TRAVEL_REFUSED: ['飞行被拒（多半是票不够或目的地不可去）', '在赚金币/练级页先算一次机票，或换目的地'],
+    E_EXPORT_OFF: ['自动导出排查包已关闭（这是正常提示，不是故障）', '要文件就点「日志 → 导出」']
+  };
+  // 没有专门条目时的关键词兜底：返回 null 表示交给通用提示。
+  function stopWhyGuess(code, note) {
+    var t = String(code || '') + ' ' + String(note || '');
+    if (/406|anti-?bot|antib|hcaptcha|验证|validation required|captcha/i.test(t)) return STOP_WHY.E_ANTIBOT_406;
+    if (/401|unauthor|登录|凭证/i.test(t)) return STOP_WHY.E_TOKEN_EXPIRED_401;
+    if (/403|IP is blocked|forbidden/i.test(t)) return STOP_WHY.E_FORBIDDEN_403;
+    if (/429|too many|限流/i.test(t)) return STOP_WHY.E_RATE_LIMITED_429;
+    if (/能量用完|体力用完|food_limit|没有医疗包|医疗包 0/i.test(t)) return STOP_WHY.E_MEDIC_EXHAUSTED;
+    if (/面包|补给|supply|bread/i.test(t)) return STOP_WHY.E_BREAD_EXHAUSTED;
+    if (/network|fetch|ECONN|Failed to fetch|timeout|超时/i.test(t)) return STOP_WHY.E_NET_ERROR;
+    if (/金币|当地币|换汇|currency/i.test(t)) return STOP_WHY.E_FX_BUY_FAILED;
+    if (/max.?level|等级上限/i.test(t)) return STOP_WHY.E_MAX_LEVEL;
+    return null;
+  }
+  // 返回 { why, fix }：why = 因为什么停，fix = 用户能自己做的那一步。
+  function stopHumanWhy(code, note) {
+    var c = String(code || '');
+    var hit = STOP_WHY[c] || stopWhyGuess(c, note);
+    if (hit) return { why: hit[0], fix: hit[1] };
+    var n = String(note || '').trim();
+    if (n && !/^E_/.test(n)) return { why: n, fix: '按上面这句去处理（多半是补给或设置有冲突），改完点「开始」再来一轮' };
+    return { why: '服务端返回了脚本没识别的错误' + (c ? '（' + c + '）' : ''), fix: '「日志 → 导出」把这轮的 txt 发我，我按代码定位' };
+  }
   function autoStop(code, note) {
     AUTO.running = false;
     // 2026-12-06：跑完必须把快照置空再巡检一次，否则面板会一直显示开跑前的等级/体力/金币
@@ -6760,8 +6822,17 @@ function buildPurchaseRows(input) {
     AUTO.step = code ? 'stopped' : 'done';
     if (note) AUTO.note = note;
     if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = null; }
-    if (code) log('err', 'AUTO', '已停止：' + code + '　' + (note || ''));
-    else log('ok', 'AUTO', '全流程跑完' + (note ? '：' + note : ''));
+    if (code) {
+      var sr = stopHumanWhy(code, note);
+      log('err', 'AUTO', '已停止：' + sr.why);
+      log('warn', 'AUTO', '怎么办：' + sr.fix);
+      log('info', 'AUTO', '停止代码 ' + code + (note ? '　' + note : ''));
+    }
+    else {
+      var sr2 = stopWhyGuess(AUTO.lastSoftStop, note);
+      log('ok', 'AUTO', '全流程跑完' + (note ? '：' + note : ''));
+      if (sr2) { log('warn', 'AUTO', '本轮是补给见底收的尾：' + sr2[0]); log('info', 'AUTO', '怎么办：' + sr2[1]); }
+    }
     try {
       var is406 = /E_ANTIBOT_406|Anti-?bot|406|验证码|hcaptcha/i.test(String(code || '') + ' ' + String(note || ''));
       if (is406) eclAlert406(String(note || code || ''));
@@ -10144,6 +10215,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     work: { status: workStatus, offers: workOffers, shift: workShift, state: workState },  // 2026-12-06：经济线第一格（上班） // 2026-12-06：汇率/换汇可观测可调用
     // 2026-12-07：把 406 提醒的开关也挂到 debug 上，好让探针能验「红框 + 标题」真的会亮、也能验消掉
     alert406: { on: eclAlert406, off: eclAlert406Clear },
+    stopWhy: stopHumanWhy,
     updateCheck: checkUpdateNow, updateApply: applyUpdate, readPatch: readPatch, patchKey: PATCH_KEY, version: VERSION, updateUrl: UPDATE_URL,
     // 排查包导出（门禁用它取数，不额外暴露任何内部状态）
     diag: {
