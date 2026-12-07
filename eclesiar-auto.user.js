@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.59
+// @version      0.5.60
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.59';
+  var VERSION = '0.5.60';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -210,6 +210,7 @@
         buyQ1AfterTrain: TEST_BUILD,     // 实测版默认捐完补买 Q1；发布版默认关
         autoRestock: true              ,         // Human 2026-12-06：自动补货 —— 练级中途没面包/没医疗包就自动按性价比补，不让训练停等
         useMedic: true,                          // Human 2026-12-07：默认用医疗包；设置里取消勾选则一个都不用
+        useAdren: true,                          // Human 2026-12-07：肾上腺素（item 49）重置每日食物次数；不勾就一个不用
         autoResume: true,                        // Human 2026-12-06：自动续跑 —— 补给见底后按服务端恢复时刻自己再来一轮
         breadDonateMinBread: 5,
         buyQ1Target: 5,
@@ -2204,6 +2205,13 @@ function buildPurchaseRows(input) {
         render();
         renderLogPage();
       }
+      else if (act === 'logJump') {
+        try {
+          var jb = el.root && el.root.querySelector('.ecl-logbig');
+          if (jb) jb.scrollTop = jb.scrollHeight;
+          state.logUnread = 0; syncLogNewBadge();
+        } catch (eJ) { }
+      }
       else if (act === 'logBack') {
         cfg.ui = cfg.ui || {};
         cfg.ui.logView = false;
@@ -2485,6 +2493,12 @@ function buildPurchaseRows(input) {
         renderSafe(); return;
       }
       // 2026-12-07 Human：设置里的「写上限/轮」删除（填数字在日常里看不出差别），改成内部固定 55 次
+      if (k === 'useAdren') {
+        cfg.p1.useAdren = (t.checked === true);
+        saveCfg();
+        log('info', 'AUTO', cfg.p1.useAdren ? '肾上腺素：允许使用（食物次数用光时自动重置）' : '肾上腺素：不使用（食物次数用完就等自然恢复）');
+        renderSafe(); return;
+      }
       if (k === 'useMedic') {
         cfg.p1.useMedic = (t.checked === true);
         saveCfg();
@@ -2854,6 +2868,7 @@ function buildPurchaseRows(input) {
     { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '每日任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '每日任务优先': '每日任务优先（先把每日 8 条做完再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线；选「每日任务优先」时开跑前先把每日任务/领奖/战役买装备做完（都不吃体力），再练光体力' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
     { k: 'useMedic', t: 'bool', label: '使用医疗包', s: 1, hint: '勾上＝体力见底时允许用医疗包（每个回满上限能量，医疗包只能靠掉落/兑换码拿到，市场买不到）；不勾＝一个都不用，只吃面包、靠自然恢复' },
+    { k: 'useAdren', t: 'bool', label: '使用肾上腺素', s: 1, hint: '勾上＝每日食物次数用完时，自动磕一个肾上腺素（物品 49）把「今天还能吃几次面包」重置回上限，然后继续吃面包；不勾＝一个都不用，食物次数用完就等自然恢复' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'autoResume', t: 'bool', label: '自动续跑', s: 1, hint: '补给见底（食物次数用完 / 没医疗包）时别一直停着：按服务端下一次恢复的时刻自动再来一轮（默认开）' },
@@ -5318,7 +5333,7 @@ function buildPurchaseRows(input) {
   // 再算需要多少 Q1，然后全网比价挑最便宜的 Q1，值得飞就飞过去买；没机票只能本地买。
   // 真机 inventory 描述原文：item 48 = "Fully recovers your energy"（医疗包 = 回满一次上限）
   //                       item 49 = "Resets daily limit of food that the player can eat"（+10 次吃面包额度）
-  var EnergyPlanConst = { Q1: 2, MEDIC: 48, FOOD_RESET: 49, PER_Q: 10, DONATE_PER_TRAIN: 5 };
+  var EnergyPlanConst = { Q1: 2, MEDIC: 48, FOOD_RESET: 49, FOOD_RESET_ADREN: 49, PER_Q: 10, DONATE_PER_TRAIN: 5 };
   function invFoodByQuality(inv) {
     var m = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
     var arr = (inv && inv.food) || [];
@@ -5367,7 +5382,9 @@ function buildPurchaseRows(input) {
     var resets = invCountAny(inv, EnergyPlanConst.FOOD_RESET);
     var medic = medicUseOn() ? invCountAny(inv, EnergyPlanConst.MEDIC) : 0;   // 2026-12-07 Human：关掉就不算它的能量   // 2026-12-07 Human：关掉就不用，潜力里也不许算
     // 吃面包：严格按用户填的品质顺序（不是脚本自选「性价比最高档」），受食物次数上限约束
-    var cap = slots + resets * 10;
+    // 2026-12-07 Human：肾上腺素也算「能多吃几口」——一个重置 = 又 10 口
+    var adrenN = adrenUseOn() ? invCountAny(inv, EnergyPlanConst.FOOD_RESET_ADREN) : 0;
+    var cap = slots + resets * 10 + adrenN * 10;
     var eatEnergy = 0, eatUsed = 0, perQ = {};
     var order = [];
     try { order = eatOrderQs(); } catch (e) { order = [5, 4, 3, 2, 1]; }
@@ -5795,6 +5812,8 @@ function buildPurchaseRows(input) {
     var now = Date.now();
     if (!force && state.updateAt && (now - state.updateAt) < 21600000) return state.update || null;
     state.updateAt = now;
+    state.updBusy = 'check'; state.updDone = '';
+    try { renderBreadSafe(); } catch (e0) { }
     var u = String((cfg && cfg.updateUrl) || UPDATE_URL);
     try {
       var urls = updateMirrors(u);
@@ -5829,24 +5848,35 @@ function buildPurchaseRows(input) {
       if (j && latest && picked && picked !== origU) j.url = picked;
       state.update = { ok: true, latest: latest, url: (j && j.url) || '', notes: (j && j.notes) || '', at: now, manual: !!force };
       var dvLog = latest ? cmpVer(latest, VERSION) : 0;
-      if (dvLog > 0) log('info', '更新', '发现新版本 ' + latest + '（当前 ' + VERSION + '）：' + (j.notes || '') + ' → ' + (j.url || u));
-      else if (dvLog === 0) log('info', '更新', '已是最新 ' + VERSION);
-      else log('info', '更新', '远端还停在 ' + latest + '（本地 ' + VERSION + ' 比它新 —— raw 的 CDN 没跟上，等几小时再看）');
+      // 2026-12-07 Human：检查/更新过程不要刷日志，状态一律显示在版本号下面那一行
+      state.updResult = (dvLog > 0 ? 'found' : (dvLog === 0 ? 'same' : 'behind'));
     } catch (e) {
       state.update = { ok: false, err: (e && e.message) || String(e), at: now, manual: !!force };
-      log('warn', '更新', '检查更新失败（不影响脚本）：' + ((e && e.message) || e));
+      state.updDone = '检查失败（网络/代理拦了 raw），可再点一次';
     }
+    state.updBusy = null;
     renderBreadSafe();
     return state.update;
   }
   // 2026-12-06 Human：点了「更新」就把新版源码下下来，存进 localStorage，刷新后由启动钩子顶替
   async function applyUpdate() {
     try {
+      state.updBusy = 'apply'; state.updDone = '';
+      try { renderBreadSafe(); } catch (e0b) { }
       var info = await checkUpdateNow(true);
       var latest = String((info && info.latest) || '');
+      state.updBusy = 'apply';
       if (!info || info.ok !== true) return { ok: false, code: 'E_UPDATE_CHECK_FAILED', err: (info && info.err) || '' };
-      if (!latest || latest === VERSION) { log('info', '更新', '已经是最新版 v' + VERSION + '，不用更新'); return { ok: false, code: 'E_UPDATE_SAME' }; }
-      if (!info.url) { log('warn', '更新', '清单里没有 url，没法下载'); return { ok: false, code: 'E_UPDATE_NO_URL' }; }
+      if (!latest || latest === VERSION) {
+        state.updBusy = null; state.updDone = '已经是最新版 v' + VERSION + '，不用更新';
+        try { renderBreadSafe(); } catch (e1) { }
+        return { ok: false, code: 'E_UPDATE_SAME' };
+      }
+      if (!info.url) {
+        state.updBusy = null; state.updDone = '清单里没有下载地址，没法更新';
+        try { renderBreadSafe(); } catch (e1b) { }
+        return { ok: false, code: 'E_UPDATE_NO_URL' };
+      }
       var r = await rawFetch(String(info.url), { method: 'GET', credentials: 'omit', cache: 'no-store' });
       // 2026-12-06：源码若带 BOM，==UserScript== 头就在第 1 行前面，头校验会失败
       // 同上的 Response 教训：这里也必须 await r.text()
@@ -5854,10 +5884,14 @@ function buildPurchaseRows(input) {
       if (!txt || txt.length < 20000) throw new Error('下载到的内容太小（' + txt.length + ' 字节），不像完整脚本');
       if (!/==UserScript==/.test(txt)) throw new Error('下载到的不是用户脚本（没有 UserScript 头）');
       localStorage.setItem(PATCH_KEY, JSON.stringify({ v: latest, src: txt, at: Date.now() }));
-      log('ok', '更新', '已下载 v' + latest + '（' + txt.length + ' 字节），刷新页面后跑新版');
+      state.updBusy = null;
+      state.updDone = '已下载新版本 v' + latest + '，刷新页面就生效';
+      try { renderBreadSafe(); } catch (e2) { }
       return { ok: true, version: latest, bytes: txt.length };
     } catch (e) {
-      log('warn', '更新', '更新失败：' + ((e && e.message) || e));
+      state.updBusy = null;
+      state.updDone = '更新失败：' + ((e && e.message) || e);
+      try { renderBreadSafe(); } catch (e3) { }
       return { ok: false, code: 'E_UPDATE_FAILED', err: (e && e.message) || String(e) };
     }
   }
@@ -5869,7 +5903,11 @@ function buildPurchaseRows(input) {
     //     并按「远端比本地新 / 一样 / 反而旧（CDN 滞后）」三种情况分开写。
     var shown = VERSION;
     var vsub = '';
-    if (u && u.manual) {
+    // 2026-12-07 Human：动作状态就写在这里（检测更新中 / 检测到新版本正在更新 / 已是最新 …），不再往日志里灌
+    if (state.updBusy === 'check') vsub = '检测更新中…';
+    else if (state.updBusy === 'apply') vsub = '检测到新版本，正在更新中…';
+    else if (state.updDone) vsub = String(state.updDone);
+    if (!vsub && u && u.manual) {
       if (u.ok === false) vsub = '检查失败（网络/代理拦了 raw），可再点一次';
       else if (u.ok && u.latest) {
         var dv = cmpVer(u.latest, VERSION);
@@ -5948,6 +5986,12 @@ function buildPurchaseRows(input) {
       } else if (r.t === 'bool' && r.k === 'useMedic') {
         // 2026-12-07：开关存在 cfg.p1.useMedic（不在 bread 子对象里），通用 bool 分支读 bc[r.k] 会恒 undefined ⇒ 勾选态永远显示「勾上」
         ctrl = '<input type="checkbox" data-bread="useMedic"' + (medicUseOn() ? ' checked' : '') + '>';
+      } else if (r.t === 'bool' && r.k === 'useAdren') {
+        ctrl = '<input type="checkbox" data-bread="useAdren"' + (adrenUseOn() ? ' checked' : '') + '>';
+      } else if (r.t === 'bool' && r.k === 'questActions') {
+        // 2026-12-07 Human：这个开关存在 cfg.ui.questActions，通用 bool 分支读 bc[r.k] ⇒ 永远渲染成没勾，点了也「勾不上去」
+        var qaOnNow = !!(cfg.ui && cfg.ui.questActions === true);
+        ctrl = '<input type="checkbox" data-bread="questActions"' + (qaOnNow ? ' checked' : '') + '>';
       } else if (r.t === 'bool' && r.k === 'breadDonate') {
         ctrl = '<input type="checkbox" data-bread="' + r.k + '"' + ((cfg.p1 && cfg.p1.donationItemId) ? ' checked' : '') + '>';
       } else if (r.t === 'bool') {
@@ -6242,10 +6286,44 @@ function buildPurchaseRows(input) {
       var box = el.root.querySelector('.ecl-logbig');
       if (!box) return;
       var last = state.logs.slice(-200);
+      // 2026-12-07 Human：用户往上翻滚看旧日志时，不要再把它拽回底部
+      var nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) <= 28;
+      var prevTop = nearBottom ? null : box.scrollTop;
       box.innerHTML = last.map(function (l) {
         return '<div class="ecl-li ' + esc(l.lv) + '"><span>' + esc(l.t) + '</span> <em>' + esc(l.mod) + '</em> ' + esc(l.msg) + '</div>';
       }).join('') || '<div class="ecl-li">（暂无日志）</div>';
-      box.scrollTop = box.scrollHeight;
+      if (nearBottom) { box.scrollTop = box.scrollHeight; state.logUnread = 0; }
+      else { box.scrollTop = prevTop; state.logUnread = (state.logUnread || 0) + 1; }
+      try { ensureLogScrollBind(box); syncLogNewBadge(); } catch (eBind) { }
+    } catch (e) { }
+  }
+  // 2026-12-07：滚动条一旦拖到底就算「已读完」，隐藏「↓ 新消息」
+  function ensureLogScrollBind(box) {
+    if (!box || box.__eclScrollBound) return;
+    box.__eclScrollBound = true;
+    box.addEventListener('scroll', function () {
+      try {
+        var nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) <= 28;
+        if (nearBottom) { state.logUnread = 0; syncLogNewBadge(); }
+      } catch (e) { }
+    });
+  }
+  function syncLogNewBadge() {
+    try {
+      if (!el.root) return;
+      var page = el.root.querySelector('.ecl-logpage');
+      if (!page) return;
+      var btn = page.querySelector('.ecl-lognew');
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.className = 'ecl-btn sm ecl-lognew';
+        btn.setAttribute('data-act', 'logJump');
+        btn.textContent = '↓ 新消息';
+        page.appendChild(btn);
+      }
+      var n = state.logUnread || 0;
+      if (n > 0) { btn.textContent = '↓ 新 ' + n + ' 条'; btn.classList.add('on'); }
+      else btn.classList.remove('on');
     } catch (e) { }
   }
   function applyLogFold() {
@@ -6258,6 +6336,8 @@ function buildPurchaseRows(input) {
     } catch (e) { }
   }
   function render() {
+    // 2026-12-07：暂停解除后要把 406 的红框/标题提醒自动收掉（不然用户过了码还以为没生效）
+    try { if (state.need406 && !state.paused && !(state.net && state.net.locked && Date.now() < (state.net.lockUntil || 0))) eclAlert406Clear(); } catch (eAc) { }
     renderRaw(); hideDiagRows(); ensureDiagObserver(); syncRunBtn(); applyLogFold();
     try { applyView(); } catch (e) { }
     try { applyView(); } catch (e) { }
@@ -6634,6 +6714,40 @@ function buildPurchaseRows(input) {
   }
 
   // 停止：唯一收口。code 空表示正常跑完。
+  // 2026-12-07 Human：「406 时脚本能否提醒我」——能：面板红框闪 + 标题前缀 + 提示音，过码后自动消掉
+  function eclBeep() {
+    try {
+      var AC = W.AudioContext || W.webkitAudioContext;
+      if (!AC) return;
+      if (!eclBeep.ctx) eclBeep.ctx = new AC();
+      var ctx = eclBeep.ctx;
+      var t0 = ctx.currentTime;
+      [880, 660, 880].forEach(function (f, i) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = f; o.type = 'sine';
+        g.gain.setValueAtTime(0.0001, t0 + i * 0.18);
+        g.gain.exponentialRampToValueAtTime(0.18, t0 + i * 0.18 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.18 + 0.16);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(t0 + i * 0.18); o.stop(t0 + i * 0.18 + 0.18);
+      });
+    } catch (e) { }
+  }
+  function eclAlert406(msg) {
+    try { state.need406 = true; state.need406at = Date.now(); } catch (e) { }
+    try { if (el.root) el.root.classList.add('ecl-alerting'); } catch (e) { }
+    try { if (!state._titleBase) state._titleBase = String(document.title || ''); document.title = '⚠ 要过人机验证 · ' + state._titleBase; } catch (e) { }
+    try { eclBeep(); } catch (e) { }
+    log('warn', 'AUTO', '需要你手动过一次人机验证（406）：' + (msg || '') + ' —— 面板已亮红，点「过验证（勾一下）」或「我已过验证 · 继续」');
+  }
+  function eclAlert406Clear() {
+    try {
+      if (!state.need406) return;
+      state.need406 = false;
+      if (el.root) el.root.classList.remove('ecl-alerting');
+      if (state._titleBase) { document.title = state._titleBase; state._titleBase = ''; }
+    } catch (e) { }
+  }
   function autoStop(code, note) {
     AUTO.running = false;
     // 2026-12-06：跑完必须把快照置空再巡检一次，否则面板会一直显示开跑前的等级/体力/金币
@@ -6648,6 +6762,11 @@ function buildPurchaseRows(input) {
     if (AUTO.timer) { clearTimeout(AUTO.timer); AUTO.timer = null; }
     if (code) log('err', 'AUTO', '已停止：' + code + '　' + (note || ''));
     else log('ok', 'AUTO', '全流程跑完' + (note ? '：' + note : ''));
+    try {
+      var is406 = /E_ANTIBOT_406|Anti-?bot|406|验证码|hcaptcha/i.test(String(code || '') + ' ' + String(note || ''));
+      if (is406) eclAlert406(String(note || code || ''));
+      else eclAlert406Clear();
+    } catch (e406) { }
     try {
       var effCode = String(code || (AUTO.lastSoftStop || ''));
       if (!effCode && /能量用完|没有医疗包|食物次数|food_limit/.test(String(note || ''))) effCode = 'E_MEDIC_EXHAUSTED';
@@ -6807,6 +6926,8 @@ function buildPurchaseRows(input) {
   // 读配置：老账号没存过 bread 键时 loadCfg 的 deepAssign 会补上默认值，这里再兜一层空对象。
   // 2026-12-07 Human：医疗包开关放在 cfg.p1.useMedic（不是 bread 子对象），统一从这里读
   function medicUseOn() { return !(cfg && cfg.p1 && cfg.p1.useMedic === false); }
+  // 2026-12-07 Human：肾上腺素＝重置每日「食物使用次数」（item 49），独立开关；默认勾上
+  function adrenUseOn() { return !(cfg && cfg.p1 && cfg.p1.useAdren === false); }
   function breadCfg() {
     var b = (cfg && cfg.p1 && cfg.p1.bread) || {};
     return b && typeof b === 'object' ? b : {};
@@ -7230,6 +7351,25 @@ function buildPurchaseRows(input) {
       return { ok: false, code: 'E_SUPPLY_EXHAUSTED', itemsUseCalls: 0, note: '补给耗尽：Q5 0、Q4 0、医疗包 0' };
     }
 
+    // 2026-12-07 Human：食物次数用光时，先磕肾上腺素（item 49 重置每日食物次数），再回到正常吃面包流程
+    if (eatOn && bars && Number(bars.foodLimit) <= 0 && adrenUseOn()) {
+      var adN = autoSupplyCount(inv, 49);
+      if (adN != null && adN > 0) {
+        try {
+          log('info', 'AUTO', '食物次数用光（food_limit 0/' + bars.foodLimitMax + '）：自动用肾上腺素重置（库存 ' + adN + ' 个，设置里可关）');
+          await apiWrite('/account/items/use', { method: 'POST', form: { itemid: '49' } });
+          AUTO.adrenUsed = (AUTO.adrenUsed || 0) + 1;
+          var gu2 = await apiGetUser();
+          bars = autoBars(gu2) || bars;
+          try { inv = await apiInventory(); } catch (eIv) { }
+          log('info', 'AUTO', '肾上腺素已用：食物次数 ' + bars.foodLimit + '/' + bars.foodLimitMax);
+        } catch (eAd) {
+          log('warn', 'AUTO', '肾上腺素没用成：' + ((eAd && eAd.message) || eAd));
+        }
+      } else if (adN === 0) {
+        log('info', 'AUTO', '食物次数用光，但仓库没有肾上腺素（item 49）；设置里若关掉也走这条');
+      }
+    }
     // 1) 面包：档位 / 区间 / 顺序一律取 cfg.p1.bread（#41），不再写死 Q5→Q4
     if (eatOn) {
       var eatPlan = breadEatPlan(bars, bc, inv);
@@ -7433,11 +7573,13 @@ function buildPurchaseRows(input) {
             }
           }
           if (useDonate) form.donation_item_id = donation.itemId;
-          // 2026-12-06 406 量化：老号 #64919 约 70 次写、新号 #65026 第 71→72 次写触发。
-          // 留 20% 余量，到软上限先停手，交给定时续跑，别把 406 撞出来。
-          var softW = Number(cfg.p1 && cfg.p1.writesSoftCap);
-          if (!isFinite(softW) || softW <= 0) softW = 55;
-          if (AUTO.writes >= softW) {
+          // 2026-12-07 Human：55 次停顿去掉 —— 用户可能就在旁边看着、随时能手动过 406，脚本别自作主张停手。
+          // 只在到量时提一句（每轮一次），然后照常继续写。
+          if (AUTO.writes === 55 && !AUTO.writeWarned) {
+            AUTO.writeWarned = true;
+            log('warn', 'AUTO', '已经连着写了 55 次（实测 70 次上下容易撞 406）：脚本继续跑，但若弹出人机验证，面板会亮红提示你过一次');
+          }
+          if (false) {
             // 2026-12-06 用户：20 分钟等太久 ⇒ 改成递减退避：第 1 次只等 3 分钟，之后 8 分钟，再之后 20 分钟
             var stopKey = 'ecl:v1:wstop:' + new Date().toISOString().slice(0, 10);
             var stopN = 0;
@@ -7711,6 +7853,10 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel .ecl-pbar{display:inline-block;width:70px;height:5px;background:#2b3038;border-radius:3px;margin-left:6px;vertical-align:middle;overflow:hidden}',
       '#ecl-auto-panel .ecl-pbar i{display:block;height:100%;background:#3fb950}',
       '#ecl-auto-panel .ecl-alert{margin-top:4px;padding:6px 8px;border:1px solid #6b2b2b;background:#2a1616;color:#ffb3b3;border-radius:6px;line-height:1.5}',
+      '#ecl-auto-panel.ecl-alerting{box-shadow:0 0 0 2px #e0533a,0 8px 30px rgba(0,0,0,.5);animation:eclAlertPulse 1.6s ease-in-out infinite}',
+      '@keyframes eclAlertPulse{0%,100%{box-shadow:0 0 0 2px rgba(224,83,58,.85),0 8px 30px rgba(0,0,0,.5)}50%{box-shadow:0 0 0 5px rgba(224,83,58,.35),0 8px 30px rgba(0,0,0,.5)}}',
+      '#ecl-auto-panel .ecl-lognew{position:sticky;bottom:6px;margin-left:auto;display:none}',
+      '#ecl-auto-panel .ecl-lognew.on{display:block}',
       '#ecl-auto-panel .ecl-chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}',
       '#ecl-auto-panel .ecl-chip{font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid #2f3540;background:#1d222a;color:#a9b2bd}',
       '#ecl-auto-panel .ecl-chip.done{border-color:#2a4a33;background:#16241b;color:#56d364}',
@@ -9994,6 +10140,8 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     quests: { scan: questScan },
     travel: { plan: travelPlanTo, to: travelTo, regions: travelRegions },
     work: { status: workStatus, offers: workOffers, shift: workShift, state: workState },  // 2026-12-06：经济线第一格（上班） // 2026-12-06：汇率/换汇可观测可调用
+    // 2026-12-07：把 406 提醒的开关也挂到 debug 上，好让探针能验「红框 + 标题」真的会亮、也能验消掉
+    alert406: { on: eclAlert406, off: eclAlert406Clear },
     updateCheck: checkUpdateNow, updateApply: applyUpdate, readPatch: readPatch, patchKey: PATCH_KEY, version: VERSION, updateUrl: UPDATE_URL,
     // 排查包导出（门禁用它取数，不额外暴露任何内部状态）
     diag: {
