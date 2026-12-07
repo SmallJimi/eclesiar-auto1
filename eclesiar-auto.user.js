@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.60
+// @version      0.5.61
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.60';
+  var VERSION = '0.5.61';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -7442,7 +7442,7 @@ function buildPurchaseRows(input) {
     return { ok: true, ready: ready.length, claimed: claimed, failed: failed };
   }
 
-  // 结束：导出脱敏排查包（脱敏后仍疑似敏感就拒绝导出，不放行）。
+  // 结束：导出脱敏排查包（默认不自动跑；只有 cfg.ui.autoExport === true 才会下载）。
   function autoFinish() {
     var bundle = null;
     try { bundle = buildLogBundle(); } catch (e) { bundle = null; }
@@ -7717,7 +7717,9 @@ function buildPurchaseRows(input) {
         autoStop('', note);
       }
       autoMark('export');
-      var ex = autoFinish();
+      // 2026-12-07 Human：跑完不要自己下载排查包（他没点导出，Downloads 里却一直堆 txt）。
+      // 只把包拼好留在内存；要文件就点面板「日志 → 导出」。
+      var ex = (cfg.ui && cfg.ui.autoExport === true) ? autoFinish() : { ok: false, code: 'E_EXPORT_OFF', note: '自动导出已关：要文件请点「日志 → 导出」' };
       return { ok: !stopped, code: stopped ? stopped.code : '', note: note, export: ex, quests: qr };
     } catch (e) {
       return autoStop(autoErrorCode(e), (e && e.message) || String(e));
