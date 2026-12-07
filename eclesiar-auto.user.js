@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.10
+// @version      0.6.11
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.10';
+  var VERSION = '0.6.11';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5983,7 +5983,13 @@ function buildPurchaseRows(input) {
       try {
         var X = W.XMLHttpRequest || XMLHttpRequest;
         var x = new X();
-        x.open('GET', url, true);
+        // 2026-12-07 用户实测：点「检查更新」仍说「已是最新」，而 raw 上已经是新版。
+        // 原因：raw.githubusercontent.com 的 CDN 会缓存旧内容，XHR 拿到的是旧版。
+        // 修法：对 raw 的地址加时间戳（+ no-cache 头）绕开缓存。
+        var u2 = String(url || '');
+        if (/raw\.githubusercontent\.com/.test(u2)) u2 += (u2.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+        x.open('GET', u2, true);
+        try { x.setRequestHeader('Cache-Control', 'no-cache'); x.setRequestHeader('Pragma', 'no-cache'); } catch (e) { }
         x.timeout = 20000;
         x.onload = function () {
           if (x.status >= 200 && x.status < 300) res(String(x.responseText || ''));
