@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.11
+// @version      0.6.12
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.11';
+  var VERSION = '0.6.12';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5989,7 +5989,7 @@ function buildPurchaseRows(input) {
         var u2 = String(url || '');
         if (/raw\.githubusercontent\.com/.test(u2)) u2 += (u2.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
         x.open('GET', u2, true);
-        try { x.setRequestHeader('Cache-Control', 'no-cache'); x.setRequestHeader('Pragma', 'no-cache'); } catch (e) { }
+        // 2026-12-07 教训：不能加 Cache-Control/Pragma 请求头 —— 会触发 CORS 预检，raw 拒绝，三个源全失败
         x.timeout = 20000;
         x.onload = function () {
           if (x.status >= 200 && x.status < 300) res(String(x.responseText || ''));
