@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.1
+// @version      0.6.9
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.1';
+  var VERSION = '0.6.9';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3533,12 +3533,18 @@ function buildPurchaseRows(input) {
     return (m === 'stock') ? 'stock' : 'auto';
   }
   // 机票成本：矿场/快递目的地都用同一套算法（机票钱 + 能量折金），缺票按市场同档最低价
+  var tripCostMemo = {};   // 2026-12-07：同一目的国 3 分钟内不重复算（快递一轮要算两段，重复算会拖到十几秒）
   async function tripCostTo(countryId) {
     if (!countryId) return { ok: false, code: 'E_TRIP_NO_TARGET' };
+    var mk0 = String(countryId);
+    var mc0 = tripCostMemo[mk0];
+    if (mc0 && (Date.now() - mc0.at) < 180000) return mc0.v;
     try {
       var tp = await travelPlanTo(countryId);  // 2026-12-06：原来写成不存在的 tripPlanTo，静默 ReferenceError
       if (!tp || !tp.ok) return { ok: false, code: (tp && tp.code) || 'E_TRIP_FAIL', raw: tp };
-      return { ok: true, q: tp.ticket.q, totalGold: Number(tp.ticket.totalGold), ticketGold: Number(tp.ticket.ticketGold), energyGold: Number(tp.ticket.energyGold), region: tp.region, country: tp.country };
+      var okV = { ok: true, q: tp.ticket.q, totalGold: Number(tp.ticket.totalGold), ticketGold: Number(tp.ticket.ticketGold), energyGold: Number(tp.ticket.energyGold), region: tp.region, country: tp.country };
+      try { tripCostMemo[mk0] = { at: Date.now(), v: okV }; } catch (e) { }
+      return okV;
     } catch (e) { return { ok: false, code: 'E_TRIP_ERR', note: String(e && e.message || e) }; }
   }
   // 2026-12-06 用户口径：金矿由系统随机出现在某个国家，不由用户手填；脚本自己读「哪里有矿」再摊机票
@@ -3659,9 +3665,40 @@ function buildPurchaseRows(input) {
     var hereId0 = (locInfo() || {}).countryId || null;
     // 这单的货物是不是机票（是的话那档票一张都不能拿来飞）
     var cargoTkQ = (isTicketItem(mm.item && mm.item.id) && mm.item && Number(mm.item.quality)) ? Number(mm.item.quality) : null;
+    var tkq0 = Number((mm.ticket && mm.ticket.quality) || 0) || null;
+    function optOf(plan, q) {
+      var os = (plan && plan.ok && plan.ticket && plan.ticket.options) || [];
+      for (var oi = 0; oi < os.length; oi++) {
+        if (Number(os[oi].q) === Number(q) && isFinite(Number(os[oi].totalGold))) {
+          return { q: Number(q), total: Number(os[oi].totalGold), energy: Number(os[oi].energyGold || 0) || 0, ticket: Number(os[oi].ticketGold || 0) || 0 };
+        }
+      }
+      return null;
+    }
+    // 2026-12-07 Human：奖励只按「Q<tkq> 的均价」补票钱 —— 所以飞的时候要用「总成本最低」的那档，
+    //   而不是让服务端默认挑最好的一档（Q5 往往比 Q3 贵一倍，差价全是我们自己补贴）
+    async function bestLegQ(map) {
+      var destIdX = Number((mm.destination && mm.destination.country_id) || 0) || null;
+      var planO = null, planD = null;
+      try { planO = await travelPlanTo(originId0 || hereId0); } catch (e) { }
+      try { planD = destIdX ? await travelPlanTo(destIdX) : null; } catch (e) { }
+      var dd = (planD && tkq0) ? optOf(planD, tkq0) : null;   // 交货那段用接单送的同档票，只出耗能
+      var best = null;
+      for (var qc = 1; qc <= 5; qc++) {
+        if (Number(map[qc] || 0) <= 0) continue;
+        if (cargoTkQ && qc === cargoTkQ) continue;
+        var oo = optOf(planO, qc);
+        if (!oo) continue;
+        var costC = oo.total + (dd ? dd.energy : 0);
+        if (!best || costC < best.cost) best = { q: qc, cost: costC, ticket: oo.ticket, energy: oo.energy };
+      }
+      if (best) { out.legPick = best; return best.q; }
+      return null;
+    }
     async function pickLegQ(map) {
-      if (!cargoTkQ) return 0;                     // 不是货票的事：照旧交给服务端自动挑
-      for (var q = 5; q >= 1; q--) { if (q === cargoTkQ) continue; if (Number(map[q] || 0) > 0) return q; }
+      var cheap = await bestLegQ(map);
+      if (cheap != null) return cheap;
+      if (cargoTkQ) { for (var q5 = 5; q5 >= 1; q5--) { if (q5 === cargoTkQ) continue; if (Number(map[q5] || 0) > 0) return q5; } return null; }
       return null;
     }
     if (cargoTkQ) {
@@ -3675,9 +3712,12 @@ function buildPurchaseRows(input) {
         return out;
       }
     }
-    var legQ0 = (await pickLegQ(await ticketInvCount(true)));
+    var invMap0 = await ticketInvCount(true);
+    var legQ0 = await pickLegQ(invMap0);
+    if (legQ0 == null && !cargoTkQ) legQ0 = 0;   // 手里一张票都没有：还是交给服务端（它会按市场买）
     if (originId0 && originRegion && hereId0 !== originId0) {
       try {
+        if (legQ0 && out.legPick) log('info', '赚金币', '快递 #' + id + ' 飞出发国这一段用 Q' + legQ0 + ' 票（总成本 ' + fmtNum(out.legPick.cost) + ' G；票补按 Q' + (tkq0 || '?') + ' 均价算）');
         var tv0 = await travelTo(originRegion, legQ0);
         out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null, ticket: (tv0 && tv0.ticket) });
         try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
@@ -3685,10 +3725,18 @@ function buildPurchaseRows(input) {
         await new Promise(function (res) { setTimeout(res, 1500); });
       } catch (e) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = String((e && e.message) || e); return out; }
     }
-    var r1 = await courierAccept(id);
-    out.steps.push({ step: 'accept', code: (r1 && r1.code) || null });
-    var m = (r1 && r1.data && r1.data.mission) || null;
-    if (!m) { out.code = 'E_COURIER_ACCEPT_FAIL'; out.note = String((r1 && (r1.description || r1.note)) || ''); return out; }
+    var m = null;
+    if (String(mm.status || '').toLowerCase() === 'accepted') {
+      // 2026-12-07 真机：上一轮接过单但没交货（人先飞走了），再 accept 一定失败（"can no longer be accepted"）
+      m = mm;
+      out.steps.push({ step: 'already-accepted', code: 'OK' });
+      log('info', '赚金币', '快递 #' + id + ' 之前已经接过单了：这次直接飞交货国交货');
+    } else {
+      var r1 = await courierAccept(id);
+      out.steps.push({ step: 'accept', code: (r1 && r1.code) || null });
+      m = (r1 && r1.data && r1.data.mission) || null;
+      if (!m) { out.code = 'E_COURIER_ACCEPT_FAIL'; out.note = String((r1 && (r1.description || r1.note)) || ''); return out; }
+    }
     var destId = Number((m.destination && m.destination.country_id) || 0) || originId0;
     var destRegion = Number((m.destination && m.destination.region_id) || 0) || null;
     if (!destId) { out.code = 'E_COURIER_NO_DEST'; return out; }
@@ -3700,7 +3748,9 @@ function buildPurchaseRows(input) {
     var legQ1 = legQ0;
     try {
       var m1 = await ticketInvCount(true);
-      var lq = await pickLegQ(m1);
+      var lq = null;
+      if (!cargoTkQ && tkq0 && Number(m1[tkq0] || 0) > 0) lq = tkq0;   // 接单送了 Q<tkq> 的票，交货这段直接用它
+      else lq = await pickLegQ(m1);
       if (cargoTkQ && lq == null) {
         out.code = 'E_COURIER_TICKET_RESERVED';
         out.note = '接完单手里已经没有非货票了（不能拿要交的 Q' + cargoTkQ + ' 去飞）：这单先不飞，回头补一张票再交货';
@@ -3816,6 +3866,59 @@ function buildPurchaseRows(input) {
       return { ok: true, code: 'E_HC_RENDER', sitekey: sk };
     } catch (e) { return { ok: false, code: 'E_HC_FAIL', note: String((e && e.message) || e) }; }
   }
+  // 2026-12-07 Human：奖励里的机票钱是按「均价」算的票补 —— 我方这张票的**实际**成本要按能用的最便宜一档估，
+  //   不能拿服务端默认的 Q5 价来当成本（Q5 常常比 Q3 贵一倍，会把这单算成「倒贴」）
+  async function cheapLegCost(countryId, excludeQ) {
+    if (!countryId) return { ok: false, code: 'E_LEG_NO_TARGET' };
+    try {
+      var tp = await travelPlanTo(countryId);
+      if (!tp || !tp.ok || !tp.ticket || !tp.ticket.options) return { ok: false, code: (tp && tp.code) || 'E_LEG_FAIL' };
+      var map = await ticketInvCount();
+      var best = null;
+      var os = tp.ticket.options || [];
+      for (var i = 0; i < os.length; i++) {
+        var q = Number(os[i].q) || 0;
+        if (!q || Number(map[q] || 0) <= 0) continue;
+        if (excludeQ && q === Number(excludeQ)) continue;
+        var tot = Number(os[i].totalGold);
+        if (!isFinite(tot)) continue;
+        if (!best || tot < best.totalGold) {
+          best = { q: q, totalGold: tot, ticketGold: Number(os[i].ticketGold || 0) || 0, energyGold: Number(os[i].energyGold || 0) || 0 };
+        }
+      }
+      if (best) return { ok: true, fromStock: true, region: tp.region, country: tp.country, q: best.q, totalGold: best.totalGold, ticketGold: best.ticketGold, energyGold: best.energyGold };
+      // 仓库里没有可用票：只能按市场价买，用服务端给的那档
+      var t0 = tp.ticket;
+      return { ok: true, fromStock: false, region: tp.region, country: tp.country, q: Number(t0.q) || null, totalGold: Number(t0.totalGold), ticketGold: Number(t0.ticketGold), energyGold: Number(t0.energyGold) };
+    } catch (e) { return { ok: false, code: 'E_LEG_ERR', note: String((e && e.message) || e) }; }
+  }
+  // 2026-12-07 Human：奖励里的机票钱是按「均价」算的票补 —— 我方实际票成本比它便宜，差额算我们赚的；
+  //   比它贵，差额就是我们自己补贴进去的。所以票补和我方实付要分开列，净值仍按实付成本算。
+  function courierLine(r, idx) {
+    var tkPart = Number(r.tkPart || 0) || 0;
+    var ourTk = Number(r.ourTk || 0) || 0;
+    var tkDiff = (r.tkDiff == null) ? (tkPart - ourTk) : Number(r.tkDiff);
+    var txt = '#' + (r.id != null ? r.id : idx) + ' ' + (r.originName || '?') + ' → ' + (r.destName || '?') + ' · 报酬 ' + fmtNum(r.pay) + ' G';
+    txt += (r.tkq ? ('（含 Q' + r.tkq + ' 票补 ' + fmtNum(tkPart) + ' G，按均价）') : '（不含票补）');
+    if (r.legQ == null && !(Number(r.ourTripGold || 0) > 0)) {
+      txt += ' · 出发国不用飞（人就在' + (r.originName || '出发国') + '）· 交货那段按 ' + (r.haveGrantQ ? ('接单送的 Q' + r.tkq + ' 票') : ('库存里最便宜的 Q' + (r.cheapQ || r.tkq || '?') + ' 票')) + ' 算（票钱由票补覆盖）';
+    } else if (ourTk > 0 || tkPart > 0) {
+      txt += ' · 我方票 ' + fmtNum(ourTk) + ' G';
+      if (tkDiff > 0.0005) txt += '（比均价省 ' + fmtNum(tkDiff) + ' G，算利润）';
+      else if (tkDiff < -0.0005) txt += '（比均价贵 ' + fmtNum(-tkDiff) + ' G，算我们补贴）';
+      else txt += '（跟均价持平）';
+    } else {
+      txt += ' · 两张票都是接单/交货时送的，机票成本 0';
+    }
+    if (Number(r.ourEnergy || 0) > 0) txt += ' · 耗能折 ' + fmtNum(r.ourEnergy) + ' G';
+    if (r.net == null || r.costKnown === false) {
+      txt += ' · 我方成本算不出（' + esc(String(r.tripErr || '机票/汇率读不到')) + '）· 这单先不接';
+    } else {
+      txt += ' · 我方成本 ' + fmtNum(r.ourTripGold) + ' G · 净值 ' + (r.net >= 0 ? '+' : '') + fmtNum(r.net) + ' G' + (r.worth ? '（值得做）' : '（不划算）');
+    }
+    if (r.cargoTkQ) txt += ' · 货是 Q' + r.cargoTkQ + ' 机票，飞时避开这档';
+    return txt;
+  }
   // 快递：/courier/status（今日次数/等级门槛）+ /courier/mission（当前任务清单）
   async function courierScan() {
     state.courier = null;
@@ -3828,6 +3931,10 @@ function buildPurchaseRows(input) {
       var list = Array.isArray(arr) ? arr : (d.mission ? [d.mission] : []);
       var rows = [];
       var hereId = (locInfo() || {}).countryId || null;
+      if (!hereId) {
+        // 刚刷新页面时快照里可能还没有 region：先补一次，否则「要不要飞出发国」判断会错
+        try { await refreshLoc(); hereId = (locInfo() || {}).countryId || null; } catch (e) { }
+      }
       for (var i = 0; i < list.length && i < 8; i++) {
         var m = list[i] || {};
         var est = m.estimate || {};
@@ -3845,24 +3952,53 @@ function buildPurchaseRows(input) {
         //   服务端 ticket=0 会自动挑库存里最好的那张，正好会把货烧掉，落地就没票交了
         var cargoTkQ = (isTicketItem(itemId) && itemQ) ? Number(itemQ) : null;
         var ourTrip = 0, tripErr = null, tripToOrigin = null, tripToDest = null;
+        var tripToOriginTk = 0, tripToOriginEn = 0, tripToOriginQ = null;
         if (originId && hereId && originId !== hereId) {
-          try { var tc = await tripCostTo(originId); if (tc && tc.ok) { tripToOrigin = Number(tc.totalGold || 0); } else { tripErr = (tc && tc.code) || 'E_TRIP'; } } catch (e) { tripErr = 'ERR'; }
+          try {
+            var tc = await cheapLegCost(originId, null);
+            if (tc && tc.ok) {
+              tripToOrigin = Number(tc.totalGold || 0);
+              tripToOriginTk = Number(tc.ticketGold || 0) || 0;
+              tripToOriginEn = Number(tc.energyGold || 0) || 0;
+              tripToOriginQ = Number(tc.q || 0) || null;
+            } else { tripErr = (tc && tc.code) || 'E_TRIP'; }
+          } catch (e) { tripErr = 'ERR'; }
         }
         // 接了单还要再飞交货国；两段都算进成本（第二段从出发国起飞，这里用「从当前位置到交货国」作上界）
+        var tripToDestTk = 0, tripToDestEn = 0;
         if (destId) {
-          try { var td = await tripCostTo(destId); if (td && td.ok) { tripToDest = Number(td.totalGold || 0); } } catch (e) { }
+          try { var td = await tripCostTo(destId); if (td && td.ok) { tripToDest = Number(td.totalGold || 0); tripToDestTk = Number(td.ticketGold || 0) || 0; tripToDestEn = Number(td.energyGold || 0) || 0; } } catch (e) { }
         }
         // 接单会送一张同档机票（acceptance.tickets），交货那段不用自己买；
         // 只有「先飞到出发国」这一段要自己掏钱；没送票（tkq 为空）时才把交货段也算进来
         var extraDest = (tkq ? 0 : Number(tripToDest || 0));
+        var extraDestTk = (tkq ? 0 : Number(tripToDestTk || 0));
+        var extraDestEn = (tkq ? 0 : Number(tripToDestEn || 0));
         ourTrip = (Number(tripToOrigin || 0) + extraDest);
+        // 票补 vs 我方实付：差价决定这块是我们赚还是我们贴
+        var tkPart = Number(tkGold || 0) || 0;
+        var ourTk = Number(tripToOriginTk || 0) + Number(extraDestTk || 0);
+        var ourEnergy = Number(tripToOriginEn || 0) + Number(extraDestEn || 0);
+        var tkDiff = (tkPart > 0 || ourTk > 0) ? (tkPart - ourTk) : null;
         // 2026-12-06 真机二次校准：到手只有 payment（钱包增量 = payment，实测 0.446 与 0.380 两单都对得上）；
         // cargo 是 guild 出货的估值，不进退款也不进我们的账；所以净值 = 报酬 − 我方飞过去的机票
-        var net = pay - ourTrip;
+        // 2026-12-07 真机抓到的假象：机票/汇率读不到时 ourTrip 会是 0，净值就被算成「白赚」→ 差点去接单。
+        //   所以成本未知时一律不给 worth，也不接。
+        var tkInv2 = null;
+        try { tkInv2 = await ticketInvCount(); } catch (e) { }
+        var haveGrantQ = !!(tkq && tkInv2 && Number(tkInv2[tkq] || 0) > 0);
+        var cheapQ = null;
+        if (tkInv2) { for (var qx = 1; qx <= 5; qx++) { if (Number(tkInv2[qx] || 0) > 0) { cheapQ = qx; break; } } }
+        var needFly = !!(originId && (!hereId || Number(originId) !== Number(hereId)));
+        var costKnown = (!tripErr) && (!needFly || tripToOrigin != null);
+        if (needFly && tripToOrigin == null && !tripErr) tripErr = 'E_LEG_UNKNOWN';
+        var net = costKnown ? (pay - ourTrip) : null;
+        var worth = costKnown && net != null && net > 0.05;
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
-          ourTripGold: ourTrip, tripErr: tripErr, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
+          tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: tkDiff, legQ: tripToOriginQ, dbgOriginId: originId, dbgDestId: destId, dbgHereId: hereId, dbgNeedFly: needFly, haveGrantQ: haveGrantQ, cheapQ: cheapQ,
+          ourTripGold: ourTrip, tripErr: tripErr, costKnown: costKnown, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
           destId: destId, destName: (m.destination && m.destination.name) || '',
-          itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: net > 0.05 });
+          itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: worth });
       }
       var stD = (st && (st.data || st)) || {};
       var lim = (d && d.limits) || {};
@@ -3910,7 +4046,15 @@ function buildPurchaseRows(input) {
     Promise.resolve().then(async function () {
       try {
         var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running;
-        if (wantRun) await goldRunOnce();
+        if (wantRun) { AUTO.goldIdleWhy = ''; await goldRunOnce(); }
+        else {
+          // 2026-12-07 Human：点了开关却「看着没反应」多半是被这三条挡住，必须写清楚
+          var why = '';
+          if (!goldModeOn()) why = '当前是练级模式（赚金币功能只在赚金币模式下跑，点左侧「赚金币模式」才动）';
+          else if (!(cfg.ui && cfg.ui.autoCourier === true)) why = '快递开关是关着的';
+          else if (AUTO.running) why = '练级模式正在跑（两个模式二选一：先停练级再跑这个）';
+          if (why && AUTO.goldIdleWhy !== why) { AUTO.goldIdleWhy = why; log('info', '赚金币', '自动循环这轮没动：' + why); }
+        }
       } catch (e) {
         log('warn', '赚金币', '自动循环这一轮出错（继续等下一轮）：' + ((e && e.message) || e));
       } finally {
@@ -3923,6 +4067,8 @@ function buildPurchaseRows(input) {
       if (goldTimer) { log('info', '赚金币', '自动循环已经在跑（' + (why || '') + '）'); return goldAutoStartDone(); }
       goldTimer = setTimeout(goldAutoTick, 800);
       log('info', '赚金币', '快递自动循环已启动：' + (why || '') + '（每 ' + Math.round(goldEveryMs() / 1000) + ' 秒检查一次，练级模式在跑时不抢）');
+      if (!goldModeOn()) log('warn', '赚金币', '注意：现在是练级模式，这个开关暂时不会动；点「赚金币模式」才跑');
+      else log('info', '赚金币', '第一次扫描现在开始（要算两段机票钱，大约十几秒出结果）');
       return goldAutoStartDone();
     } catch (e) { return null; }
   }
@@ -3946,7 +4092,7 @@ function buildPurchaseRows(input) {
     var firstTk = null;
     (c.rows || []).forEach(function (r) { if (r.worth === true && firstTk == null && r.tkq) firstTk = r.tkq; });
     var bulk = needTrips ? await bulkTicketPlan(needTrips, firstTk) : { ok: false, code: 'E_TICKET_NO_NEED' };
-    log('info', '赚金币', '快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单') : ('读不到（' + c.code + '）'))
+    log('info', '赚金币', '快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单' + (needTrips === 0 ? '（每单净值都不够，这轮不接）' : '')) : ('读不到（' + c.code + '）'))
       + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
     // 快递开关开着 + 今日没到上限 → 真做一单（接单 → 飞交货地 → 交货）
     var didOne = null;
@@ -3984,7 +4130,7 @@ function buildPurchaseRows(input) {
     if (c && c.rows && c.rows.length) {
       for (var i = 0; i < c.rows.length && i < 4; i++) {
         var r = c.rows[i];
-        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (r.id != null ? r.id : i) + ' ' + (r.originName || '?') + ' → ' + (r.destName || '?') + ' · 报酬 ' + fmtNum(r.pay) + ' G（内含 Q' + (r.tkq || '?') + ' 机票）· 我方机票 ' + (r.ourTripGold > 0 ? (fmtNum(r.ourTripGold) + ' G') : '0 G（货已在飞的那一段送票）') + ' · 净值 ' + (r.net >= 0 ? '+' : '') + fmtNum(r.net) + ' G' + (r.worth ? '（值得做）' : '（不划算）')) + '</span></div>');
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(courierLine(r, i)) + '</span></div>');
       }
     }
     // 2026-12-06 Human：这一行随「机票一次买齐」一起去掉（那个开关没有实际功能）
@@ -6277,11 +6423,12 @@ function buildPurchaseRows(input) {
       + sw(ac, 'courier')
       + cMaxHtml
     ));
-    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(cc ? (cc.err ? ('读不到：' + cc.err) : (cc.today + '/' + cc.limit + ' 单 · 清单 ' + cc.rows.length + ' 条 · 值得做 ' + (cc.worthCount || 0) + ' 单')) : '还没扫（进模式后自动扫）') + '</span></div>');
+    rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(cc ? (cc.err ? ('读不到：' + cc.err) : (cc.today + '/' + cc.limit + ' 单 · 清单 ' + cc.rows.length + ' 条 · 值得做 ' + (cc.worthCount || 0) + ' 单' + (cc.at ? (' · 上次检查 ' + new Date(cc.at).toTimeString().slice(0, 8)) : ''))) : '还没扫（进模式后自动扫）')
+      + (ac ? (goldModeOn() ? '' : '（现在是练级模式：这个开关不生效）') : '') + '</span></div>');
     if (cc && cc.rows && cc.rows.length) {
       for (var gi = 0; gi < cc.rows.length && gi < 3; gi++) {
         var gr = cc.rows[gi];
-        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('#' + (gr.id != null ? gr.id : gi) + ' ' + (gr.originName || '?') + ' → ' + (gr.destName || '?') + ' · 报酬 ' + fmtNum(gr.pay) + ' G（内含 Q' + (gr.tkq || '?') + ' 机票）· 我方机票 ' + (gr.ourTripGold > 0 ? (fmtNum(gr.ourTripGold) + ' G') : '0 G（货已在飞的那一段送票）') + ' · 净值 ' + (gr.net >= 0 ? '+' : '') + fmtNum(gr.net) + ' G' + (gr.worth ? '（值得做）' : '（不划算）') + (gr.cargoTkQ ? (' · 货是 Q' + gr.cargoTkQ + ' 机票，飞时避开这档') : '')) + '</span></div>');
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(courierLine(gr, gi)) + '</span></div>');
       }
     }
     // 机票：功能键（算一次票钱）+ 模式下拉 + 「优先 → 范围」两个一格
