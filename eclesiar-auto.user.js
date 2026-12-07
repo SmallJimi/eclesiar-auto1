@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.5.56
+// @version      0.5.59
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.5.56';
+  var VERSION = '0.5.59';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -209,6 +209,7 @@
         buySource: 'LOCAL',
         buyQ1AfterTrain: TEST_BUILD,     // 实测版默认捐完补买 Q1；发布版默认关
         autoRestock: true              ,         // Human 2026-12-06：自动补货 —— 练级中途没面包/没医疗包就自动按性价比补，不让训练停等
+        useMedic: true,                          // Human 2026-12-07：默认用医疗包；设置里取消勾选则一个都不用
         autoResume: true,                        // Human 2026-12-06：自动续跑 —— 补给见底后按服务端恢复时刻自己再来一轮
         breadDonateMinBread: 5,
         buyQ1Target: 5,
@@ -2367,7 +2368,7 @@ function buildPurchaseRows(input) {
       if (t.getAttribute && t.getAttribute('data-pointskill')) {
         cfg.ui = cfg.ui || {};
         var psk = String(t.value || '');
-        var okPsk = false;
+        var okPsk = (psk === 'none');
         for (var pi = 0; pi < POINT_SKILLS.length; pi++) { if (POINT_SKILLS[pi][0] === psk) okPsk = true; }
         if (!okPsk) psk = 'endurance';
         cfg.ui.pointSkill = psk;
@@ -2483,7 +2484,13 @@ function buildPurchaseRows(input) {
         log('info', 'AUTO', cfg.p1.autoResume ? '自动续跑已开启：补给见底后按恢复时刻自动再来一轮' : '自动续跑已关闭：补给见底就停，等你手动点「开始」');
         renderSafe(); return;
       }
-      if (k === 'writesSoftCap') { var ws = parseInt(String(t.value || '').replace(/[^0-9]/g, ''), 10); if (isFinite(ws) && ws > 0) cfg.p1.writesSoftCap = ws; else cfg.p1.writesSoftCap = 55; saveCfg(); renderBreadSafe(); return; }
+      // 2026-12-07 Human：设置里的「写上限/轮」删除（填数字在日常里看不出差别），改成内部固定 55 次
+      if (k === 'useMedic') {
+        cfg.p1.useMedic = (t.checked === true);
+        saveCfg();
+        log('info', 'AUTO', cfg.p1.useMedic ? '医疗包：允许使用（体力见底时用，每个回满上限）' : '医疗包：不使用（一个都不动，只吃面包、靠自然恢复）');
+        renderSafe(); return;
+      }
       if (k === 'autoRestock') {
         cfg.p1.bread.autoRestock = (t.checked === true);
         saveCfg();
@@ -2845,8 +2852,8 @@ function buildPurchaseRows(input) {
     { k: 'ticketQDir', t: 'tqdir', label: '机票Q', s: 1, hint: '两个格子各填一个 1-5 的数字（5→3 = 优先 Q5，没票再看 Q4、Q3；3→3 默认只用 Q3）' },
     { k: 'autoBuyTicket', t: 'bool', label: '自动买机票', s: 1, hint: '仓库没有票、且这趟值得飞时才买；在你填的机票Q顺序里最划算的那一档' },
     { k: 'priority', t: 'enum', label: '运行优先级', s: 1, opts: ['训练优先', '每日任务优先', '按性价比'], labs: { '训练优先': '训练优先（先练光体力，任务收尾做）', '每日任务优先': '每日任务优先（先把每日 8 条做完再练）', '按性价比': '按性价比（只做正收益任务）' }, hint: '默认训练优先：练级是主线；选「每日任务优先」时开跑前先把每日任务/领奖/战役买装备做完（都不吃体力），再练光体力' },
-    { k: 'writesSoftCap', t: 'text', label: '写上限/轮', s: 1, hint: '连续写多少次就主动停手（实测 70 次左右会撞 406，默认 55，留余量）。到点按递减退避续跑：第 1 次停 3 分钟、第 2 次 8 分钟、之后每次 20 分钟' },
   { k: 'autoRestock', t: 'bool', label: '自动补货', s: 1, hint: '练级中一旦没面包/没医疗包就自动算性价比补货：先扫各国报价挑最便宜，再按预算下单（本国市场立刻能买的先买，跨国只在明显更划算时提示）' },
+    { k: 'useMedic', t: 'bool', label: '使用医疗包', s: 1, hint: '勾上＝体力见底时允许用医疗包（每个回满上限能量，医疗包只能靠掉落/兑换码拿到，市场买不到）；不勾＝一个都不用，只吃面包、靠自然恢复' },
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'autoResume', t: 'bool', label: '自动续跑', s: 1, hint: '补给见底（食物次数用完 / 没医疗包）时别一直停着：按服务端下一次恢复的时刻自动再来一轮（默认开）' },
@@ -4705,13 +4712,41 @@ function buildPurchaseRows(input) {
           })(ck);
         }
       } catch (e) { }
-      log('info', 'MH', '市场历史入库 ' + c + '：' + rows.length + ' 档 / ' + offers.length + ' 条挂单（库内该档 ' + docs[0].h.length + ' 小时）');
+      try { mhProgressTick(); } catch (e) { }   // 只按 10% 档打进度，不逐国刷屏
       return { ok: true, c: c, groups: rows.length, offers: offers.length };
     } catch (e) {
       mhErr = String((e && e.message) || e);
       log('warn', 'MH', '历史入库失败：' + mhErr);
       return { ok: false, code: 'E_MH_FAIL', note: mhErr };
     }
+  }
+  // 2026-12-07 Human：扫描过程不上屏 —— 只按覆盖率每跨一档 10% 打一行「市场价格已记录 N%」
+  var MH_PCT_KEY = 'ecl:v1:mh:pct';
+  var mhPctBusy = false;
+  function mhProgressTick() {
+    if (mhPctBusy) return;
+    mhPctBusy = true;
+    Promise.resolve(mhAll('books')).then(function (docs) {
+      var now = Date.now(), hit = {};
+      for (var i = 0; i < (docs || []).length; i++) {
+        var d0 = docs[i];
+        if (!d0 || d0.c == null) continue;
+        var t0 = (d0.last && Number(d0.last.t)) || 0;
+        if (t0 && (now - t0) < 24 * 3600 * 1000) hit[Number(d0.c)] = 1;
+      }
+      return Promise.resolve(xmCountries()).then(function (cs) {
+        var list = (cs || []).filter(function (c) { return c && Number(c.id) > 0 && Number(c.id) < 1000; });
+        var total = list.length || 53, got = Object.keys(hit).length;
+        var bucket = Math.min(100, Math.floor((got * 100 / total) / 10) * 10);
+        var st = {};
+        try { st = JSON.parse(localStorage.getItem(MH_PCT_KEY) || '{}') || {}; } catch (e) { st = {}; }
+        if (bucket >= 10 && bucket > Number(st.bucket || 0)) {
+          st.bucket = bucket;
+          try { localStorage.setItem(MH_PCT_KEY, JSON.stringify(st)); } catch (e) { }
+          log('info', 'MH', '市场价格已记录 ' + bucket + '%（' + got + '/' + total + ' 国）');
+        }
+      });
+    }).catch(function () { }).then(function () { mhPctBusy = false; }, function () { mhPctBusy = false; });
   }
   // 汇率：每币种一条 doc，小时内取最近一次、按天保留 30 天
   // 2026-12-06 用户口径：要「每个国家 / 每种品质 / 每种货物」全量，光靠比价时带 type/quality 过滤的请求只够记一档。
@@ -4778,11 +4813,10 @@ function buildPurchaseRows(input) {
       var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
       if (!of.length) {
         try { var stz = mhSweepStateRead(); stz.skip = stz.skip || {}; stz.skip[c.id] = Date.now(); mhSweepStateWrite(stz); } catch (e) { }
-        log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + ' 没有挂单，12 小时内不再重复扫');
+        // 2026-12-07 Human：这类过程日志不再上屏（只留 12 小时冷却的记录）
         return { ok: false, code: 'E_MH_SWEEP_EMPTY', country: c.id, name: c.name };
       }
-      var rc = await mhRecordScan(Number(c.id), of, true);
-      log('info', 'MH', '全量扫一国：' + String(c.name || c.id) + '（' + of.length + ' 条挂单，' + ((rc && rc.groups) || 0) + ' 档' + (pk.t ? ('，上次 ' + Math.round(agoMs / 60000) + ' 分钟前') : '，首次') + '）');
+      var rc = await mhRecordScan(Number(c.id), of, true);   // 2026-12-07 Human：逐国日志去掉，进度改由 mhProgressTick 按 10% 打
       try { var st0 = mhSweepStateRead(); st0.lastCountry = c.id; st0.lastT = Date.now(); st0.n = (Number(st0.n) || 0) + 1; mhSweepStateWrite(st0); } catch (e) { }
       return { ok: true, country: c.id, name: c.name, offers: of.length, groups: (rc && rc.groups) || 0, wasMissing: pk.miss, agoMin: isFinite(agoMs) ? Math.round(agoMs / 60000) : null };
     } catch (e) {
@@ -5331,7 +5365,7 @@ function buildPurchaseRows(input) {
     var slots = isFinite(Number(slotsRaw)) ? Number(slotsRaw) : 0;
     var foods = invFoodByQuality(inv);
     var resets = invCountAny(inv, EnergyPlanConst.FOOD_RESET);
-    var medic = invCountAny(inv, EnergyPlanConst.MEDIC);
+    var medic = medicUseOn() ? invCountAny(inv, EnergyPlanConst.MEDIC) : 0;   // 2026-12-07 Human：关掉就不算它的能量   // 2026-12-07 Human：关掉就不用，潜力里也不许算
     // 吃面包：严格按用户填的品质顺序（不是脚本自选「性价比最高档」），受食物次数上限约束
     var cap = slots + resets * 10;
     var eatEnergy = 0, eatUsed = 0, perQ = {};
@@ -5911,6 +5945,9 @@ function buildPurchaseRows(input) {
           + '<input type="text" data-bread="buyQMax" value="' + esc(String(bhi)) + '" style="width:2.6em" maxlength="1" inputmode="numeric" aria-label="最低买到哪档">';
       } else if (r.t === 'qtext') {
         ctrl = '<input type="text" data-bread="' + r.k + '" value="' + esc(String((bc.buyQList != null && bc.buyQList !== '') ? bc.buyQList : (bc.buyQ == null ? '' : bc.buyQ))) + '" style="width:6.5em" placeholder="5,4">';
+      } else if (r.t === 'bool' && r.k === 'useMedic') {
+        // 2026-12-07：开关存在 cfg.p1.useMedic（不在 bread 子对象里），通用 bool 分支读 bc[r.k] 会恒 undefined ⇒ 勾选态永远显示「勾上」
+        ctrl = '<input type="checkbox" data-bread="useMedic"' + (medicUseOn() ? ' checked' : '') + '>';
       } else if (r.t === 'bool' && r.k === 'breadDonate') {
         ctrl = '<input type="checkbox" data-bread="' + r.k + '"' + ((cfg.p1 && cfg.p1.donationItemId) ? ' checked' : '') + '>';
       } else if (r.t === 'bool') {
@@ -6768,6 +6805,8 @@ function buildPurchaseRows(input) {
   //   HUMAN_STATED  —— Human 2026-12-04 口述：波兰体力上限 600 / 其他 400 会随攻城变动、
   //                   「Q1 面包只做训练捐赠，不当补能」、面包没了先不自动买。
   // 读配置：老账号没存过 bread 键时 loadCfg 的 deepAssign 会补上默认值，这里再兜一层空对象。
+  // 2026-12-07 Human：医疗包开关放在 cfg.p1.useMedic（不是 bread 子对象），统一从这里读
+  function medicUseOn() { return !(cfg && cfg.p1 && cfg.p1.useMedic === false); }
   function breadCfg() {
     var b = (cfg && cfg.p1 && cfg.p1.bread) || {};
     return b && typeof b === 'object' ? b : {};
@@ -7049,17 +7088,19 @@ function buildPurchaseRows(input) {
   ];
   function pointSkillKey() {
     var k = String((cfg.ui && cfg.ui.pointSkill) || '');
+    if (k === 'none') return 'none';   // 2026-12-07 Human：选「自己加点」= 脚本不投，点数留着
     for (var i = 0; i < POINT_SKILLS.length; i++) { if (POINT_SKILLS[i][0] === k) return k; }
     return 'endurance';
   }
   function pointSkillLabel(key) {
     var k = key || pointSkillKey();
+    if (k === 'none') return '自己加点';
     for (var i = 0; i < POINT_SKILLS.length; i++) { if (POINT_SKILLS[i][0] === k) return POINT_SKILLS[i][1]; }
     return '耐力';
   }
   function pointSkillOpts() {
     var cur = pointSkillKey();
-    var out = '';
+    var out = '<option value="none"' + (cur === 'none' ? ' selected' : '') + '>自己加点（点数留着）</option>';
     for (var i = 0; i < POINT_SKILLS.length; i++) {
       var v = POINT_SKILLS[i][0];
       out += '<option value="' + v + '"' + (v === cur ? ' selected' : '') + '>' + POINT_SKILLS[i][1] + '</option>';
@@ -7107,6 +7148,10 @@ function buildPurchaseRows(input) {
     }
     var sk = pointSkillKey();
     var lb = pointSkillLabel(sk);
+    if (sk === 'none') {
+      log('info', 'AUTO', '属性点：设置里选了「自己加点」，' + amount + ' 点留着不动（脚本不投、也不消耗）');
+      return { ok: false, code: 'E_ALLOC_MANUAL', note: '用户自己加点，脚本不投，点数保留' };
+    }
     log('info', 'AUTO', '属性点：回读 unspent_points=' + amount + '，全部投' + lb + '（' + sk + '）（先加点，再补能；投点前能量上限 '
       + before.max + ' 来自 getuser 回读）');
     try {
@@ -7156,8 +7201,10 @@ function buildPurchaseRows(input) {
     // 「形状判不出就试一次」，换来一次注定 400 的非幂等写请求。
     var q5n = autoSupplyCount(inv, AUTO.ENERGY_SOURCES.q5);
     var q4n = autoSupplyCount(inv, AUTO.ENERGY_SOURCES.q4);
-    var medicN = autoSupplyCount(inv, AUTO.MEDIC_ITEMID);
-    if (q5n == null || q4n == null || medicN == null) {
+    // 2026-12-07 Human：设置里可以关掉「使用医疗包」——关掉时当它不存在：不计数、不用、也不因它停手
+    var mcOff = !medicUseOn();
+    var medicN = mcOff ? 0 : autoSupplyCount(inv, AUTO.MEDIC_ITEMID);
+    if (q5n == null || q4n == null || (medicN == null && !mcOff)) {
       log('warn', 'AUTO', '库存形状判不出补给数量（food / consumables / items 三个数组都不在回包里），按耗尽停手：不试发、不猜数');
       return { ok: false, code: 'E_SUPPLY_QTY_UNKNOWN', itemsUseCalls: 0, note: '库存形状判不出，未发任何写请求' };
     }
@@ -7210,6 +7257,7 @@ function buildPurchaseRows(input) {
     if (isFinite(bars.itemLeft) && bars.itemLeft <= 0) {
       return { ok: false, code: 'E_MEDIC_EXHAUSTED', note: '每日道具次数已用完（' + bars.itemLeft + '/' + bars.itemMax + '）' };
     }
+    if (mcOff) return { ok: false, code: 'E_MEDIC_OFF', note: '设置里取消了「使用医疗包」：这一轮不用它，只靠面包和自然恢复' };
     var cn = medicN;
     if (cn === 0) return { ok: false, code: 'E_MEDIC_EXHAUSTED', note: '仓库里没有医疗包（itemid ' + AUTO.MEDIC_ITEMID + '；不在表内 = 0，不再试发）' };
 
