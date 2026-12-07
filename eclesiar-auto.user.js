@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.12
+// @version      0.6.13
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.12';
+  var VERSION = '0.6.13';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5978,6 +5978,23 @@ function buildPurchaseRows(input) {
   // 版本号只在文件顶部声明一次（2026-12-06：这里原来还有一份，改版本得改两处，容易漏）
     // 2026-12-06：页面里的 fetch 被本站/插件包装过，读 body 时可能已被别人 consume（await r.text() 回空串），
   // 表现为「检查更新永远说已是最新」。改用 XHR 直接拿 responseText，绕开 Response body 的归属问题。
+  // 2026-12-07：GitHub Contents API 走的是 api.github.com（不经过 raw 的 CDN），回来是 JSON 里带 base64
+  function b64ToText(b64) {
+    try {
+      var bin = atob(String(b64).replace(/[\r\n]/g, ''));
+      var u8 = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(u8);
+    } catch (e) { return ''; }
+  }
+  function b64IfApi(u, txt) {
+    if (!/api\.github\.com/.test(String(u || ''))) return String(txt || '');
+    try {
+      var o = JSON.parse(txt);
+      if (o && o.content) return b64ToText(o.content);
+    } catch (e) { }
+    return String(txt || '');
+  }
   function httpGetText(url) {
     return new Promise(function (res, rej) {
       try {
@@ -5992,7 +6009,7 @@ function buildPurchaseRows(input) {
         // 2026-12-07 教训：不能加 Cache-Control/Pragma 请求头 —— 会触发 CORS 预检，raw 拒绝，三个源全失败
         x.timeout = 20000;
         x.onload = function () {
-          if (x.status >= 200 && x.status < 300) res(String(x.responseText || ''));
+          if (x.status >= 200 && x.status < 300) res(b64IfApi(String(u2), String(x.responseText || '')));
           else rej(new Error('HTTP ' + x.status));
         };
         x.onerror = function () { rej(new Error('网络错误')); };
@@ -6021,6 +6038,9 @@ function buildPurchaseRows(input) {
     if (m) {
       out.push('https://github.com/' + m[1] + '/' + m[2] + '/raw/' + m[3] + '/' + m[4]);
       out.push('https://cdn.jsdelivr.net/gh/' + m[1] + '/' + m[2] + '@' + m[3] + '/' + m[4]);
+      // 2026-12-07：raw/jsDelivr 都可能被 CDN 钉在旧版本（用户另一台电脑上就停在 0.5.53），
+      // GitHub Contents API 不经过那层缓存，作为最后的兜底源。
+      out.push('https://api.github.com/repos/' + m[1] + '/' + m[2] + '/contents/' + m[4] + '?ref=' + m[3]);
     }
     return out;
   }
