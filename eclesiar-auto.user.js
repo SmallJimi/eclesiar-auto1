@@ -6130,7 +6130,7 @@ function buildPurchaseRows(input) {
         var whyTop = [];
         try {
           var rk = Object.keys(stat.reasons || {}).sort(function (x, y) { return (stat.reasons[y] || 0) - (stat.reasons[x] || 0); }).slice(0, 2);
-          for (var ri = 0; ri < rk.length; ri++) whyTop.push(rk[ri] + '×' + stat.reasons[rk[ri]]);
+          for (var ri = 0; ri < rk.length; ri++) whyTop.push(rk[ri].replace(/#/g, 'n') + '×' + stat.reasons[rk[ri]]);
         } catch (e) { }
         glogPush('info', 'GUIDE', '全球这一轮没有便宜到值得买的货（要低于 30 天中位数 ' + fmtNum(g.buyBelowPct || 25) + '% 或跌破 p25 才算）'
           + '｜这一轮 ' + stat.rows + ' 条货：有历史记录 ' + stat.hist + ' 条、判定通过 ' + stat.judged + ' 条'
@@ -6346,7 +6346,7 @@ function buildPurchaseRows(input) {
           var whyUi = '';
           try {
             var rk2 = Object.keys(st2.reasons || {}).sort(function (x, y) { return (st2.reasons[y] || 0) - (st2.reasons[x] || 0); }).slice(0, 2);
-            whyUi = rk2.map(function (k2) { return k2.replace(/#/g, '').trim() + '×' + st2.reasons[k2]; }).join('、');
+            whyUi = rk2.map(function (k2) { return k2.replace(/#/g, 'n').trim() + '×' + st2.reasons[k2]; }).join('、');
           } catch (e) { }
           rows.push('<div class="ecl-row"><span class="v ecl-sub">全球这一轮没有便宜到值得买的货（要低于该国 30 天中位数 ' + esc(String(g.buyBelowPct || 25)) + '%，或跌破 p25）'
             + (st2.rows ? ('｜' + st2.rows + ' 条货：有历史 ' + (st2.hist || 0) + ' 条、通过 ' + (st2.judged || 0) + ' 条' + (whyUi ? '（' + whyUi + '）' : '')) : '')
