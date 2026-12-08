@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.22
+// @version      0.6.23
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.22';
+  var VERSION = '0.6.23';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -231,6 +231,10 @@
       // 2026-12-08 Human 第 3 条：练级模式里的「每天自动工作一次」，由用户自己勾（默认关，新用户尤其不动）
       autoWork: false,                         // 没工作 → 自动找「能进 + 工资最高」的岗入职；已有工作 → 不动它，每天上班一次
       waitForSupply: true,                     // Human 2026-12-08：食物次数用光时保持运行、静默等到恢复时刻（不写「已停止」日志）
+      // 2026-12-08 真机实测（新号 65303，教程 8 步 + 11 步两段）：教程的推进几乎全是「点卡片按钮/按 Esc/点亮起的那颗按钮」，
+      //   只有属性点那步要真投点（且条件是待分配归零，不是卡片上写的「1 点」）。
+      //   默认关：新手教程动的是账号里的真实状态，只在用户点面板「自动做完」或自己勾上这条时才跑。
+      tutAuto: false,                          // 勾上＝安装后第一次检测到教程就自己走完（不勾就只能手点「推进」）
         breadDonateMinBread: 5,
         buyQ1Target: 5,
         allowQ1AsEnergy: false,
@@ -446,7 +450,8 @@
         useAdren: false,
         autoResume: false,
         autoWork: false
-      }
+      },
+      tutAuto: false
     },
     p2x: { live: false },
     p3: { liveWrites: false },
@@ -2488,6 +2493,7 @@ function buildPurchaseRows(input) {
       else if (act === 'guideLogPage') { cfg.guide = cfg.guide || {}; cfg.guide.logOpen = !cfg.guide.logOpen; saveCfg(); renderGuideSec(); }
       else if (act === 'setCountry') { setCountryById(homeCountryId()).then(function (r) { if (!r.ok) log('warn', '国家', '没换：' + r.code); }).catch(function (e) { log('warn', '国家', String((e && e.message) || e)); }); }
       else if (act === 'tutNext') { tutAdvance().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
+      else if (act === 'tutAuto') { tutAuto().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'tutSkip') { tutSkip().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'supplyBuy') {
         autoSupplyBuy('面板').then(function (r) {
@@ -3059,6 +3065,202 @@ function buildPurchaseRows(input) {
     sk.click();
     log('warn', '教程', '点了「跳过教程」（新手奖励就见不到了，你自己决定）');
     return { ok: true, code: 'E_TUT_SKIP_CLICK' };
+  }
+
+  // ── 新手教程「自动做完」（2026-12-08 真机实测账号 65303 走完 8 步 + 11 步两段）──────────
+  //   真机看到的实际推进方式，按优先级：
+  //     ① 属性点那一步（卡片写「点击属性旁的箭头，分配 1 点」）——文字是 1 点，**真实条件是待分配点数归零**：
+  //        只投 1 点卡片仍停在第 2 步，把剩下的 4 点全投完才跳到第 3 步（实测 6→5→4→…→0，第 4 次点击才跳）。
+  //        所以这里按用户设置投全部；设置选「自己加点」时脚本不投，落 E_TUT_NEEDS_POINTS（投哪项是用户的决定）。
+  //     ② 卡片写「关闭此窗口以继续」→ 卡片自己没有按钮，只能按 Esc（真机实测 window.ok）
+  //     ③ 卡片写「离开战场以继续」→ 没有 pulse、没有按钮，回 dashboard 才算离开（实测这一步只有这样才推进）
+  //     ④ 卡片自己的按钮「明白了 / 稍后 / 继续」→ 直接点（优先于 pulse，避免点错）
+  //     ⑤ 页面上亮起的 pulse 按钮 → 只在**文本命中动作白名单**时才点：
+  //        曾经按 pulse 的几何中点去 elementsFromPoint，点到了战绩账本里的「3 Guest-1ACA97CE」，跳到别人主页、教程回退；
+  //        所以这里只认 <button>，且动作词必须白名单（训练/战斗/工作/市场/仓库/快递任务/接受任务/加入战斗/前往/战役/新手战场/食物/吃）。
+  // 2026-12-08 真机实测（新号 65303，教程两段：8 步 + 11 步）：
+  //   站点给教程要点的目标都打了 data-onboarding-anchor（实测见过 markets-open / campaign-open / campaign-select /
+  //   daily-quests / quick-train / quick-fight / quick-work / energy-bar / chat-open / chat-panel / onboarding-conversation），
+  //   高亮框 .onboarding-tour-pulse 和 anchor 是同一块（框比按钮大约 12px）。认 anchor 比认文字可靠得多。
+  //   判定顺序：① 属性点 ②「离开战场」→ 回 dashboard ③「关闭此窗口」→ 点遮罩层（实测 Esc（合成与真键都试过）不推进，
+  //   点遮罩才关掉上一步开出来的弹窗）④ 卡片自己的按钮（明白了/稍后/继续）⑤ 高亮框对应 anchor（没有 anchor 才退回白名单文字）。
+  //   反面教训：曾按高亮框几何中点 elementsFromPoint 取命中元素，点到了战绩账本里的「3 Guest-1ACA97CE」→ 跳别人主页、教程回退。
+  var TUT_CARD_WORDS = /^(明白了|稍后|继续|下一步|知道了|确认|好的|开始|进入|完成)/;
+  var TUT_ACT_WORDS = /^(训练|战斗|工作|市场|仓库|快递任务|接受任务|加入战斗|前往|战役|新手战场|食物|吃|聊天|消息|数值战斗|区域|更多|More)/;
+
+  function tutVisible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    var r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < window.innerHeight + 8;
+  }
+
+  // React 只认真实输入序列；单纯 el.click() 对很多自绘按钮无效（实测）。
+  // 2026-12-08 实测补充：聊天列表里那个「接待委员会」行，只发 MouseEvent 点不开（卡片停在「打开新人接待委员会」不动），
+  //   用 CDP 真鼠标点同一个坐标就开了 ⇒ 该行大概挂在 pointerdown 上。所以在 MouseEvent 序列之外再补一遍 PointerEvent
+  //   （pointerId/pointerType/isPrimary 齐全）。脚本在页面内拿不到「受信任事件」，这一步若还不动就由 tutAuto 记 warn 让人手点。
+  function tutRealClick(el) {
+    if (!el) return false;
+    var r = el.getBoundingClientRect();
+    var cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
+    var opt = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, view: window };
+    var pOpt = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+    try {
+      if (window.PointerEvent) {
+        ['pointerover', 'pointerenter'].forEach(function (t2) { el.dispatchEvent(new PointerEvent(t2, pOpt)); });
+      }
+      ['mouseover', 'mousemove'].forEach(function (t2) { el.dispatchEvent(new MouseEvent(t2, opt)); });
+      if (window.PointerEvent) {
+        pOpt.buttons = 1;
+        el.dispatchEvent(new PointerEvent('pointerdown', pOpt));
+      }
+      el.dispatchEvent(new MouseEvent('mousedown', opt));
+      if (window.PointerEvent) {
+        pOpt.buttons = 0;
+        el.dispatchEvent(new PointerEvent('pointerup', pOpt));
+      }
+      el.dispatchEvent(new MouseEvent('mouseup', opt));
+      el.dispatchEvent(new MouseEvent('click', opt));
+    } catch (e) { }
+    try { el.focus(); } catch (e) { }
+    return true;
+  }
+
+  // 高亮框对应的那个 anchor（重叠最多的；没有重叠就退回 tutPulseTarget() 往上找 anchor）
+  function tutPulseAnchor() {
+    var pulse = document.querySelector('.onboarding-tour-pulse');
+    var pr = pulse ? pulse.getBoundingClientRect() : null;
+    var anchors = [].slice.call(document.querySelectorAll('[data-onboarding-anchor]')).filter(tutVisible);
+    if (pr && pr.width > 4) {
+      var best = null, bestArea = 0;
+      anchors.forEach(function (a) {
+        var r = a.getBoundingClientRect();
+        var ox = Math.min(r.right, pr.right) - Math.max(r.left, pr.left);
+        var oy = Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top);
+        var area = (ox > 0 && oy > 0) ? ox * oy : 0;
+        if (area > bestArea) { bestArea = area; best = a; }
+      });
+      if (best) return best;
+    }
+    var t = null;
+    try { t = tutPulseTarget(); } catch (e) { t = null; }
+    var near = (t && t.closest) ? t.closest('[data-onboarding-anchor]') : null;
+    return near || (t && tutVisible(t) ? t : null);
+  }
+
+  async function tutAutoStep() {
+    var ti = tutInfo();
+    if (!ti.on) return { ok: false, code: 'E_TUT_NONE' };
+    var card = document.querySelector('.onboarding-tour-card');
+    var txt = card ? String(card.innerText || '') : '';
+    // ① 属性点（条件是「待分配归零」，卡片文字写的 1 点不算数）
+    if (/待分配|属性点/i.test(txt) && /分配/i.test(txt)) {
+      var gu = null;
+      try { gu = await apiGetUser(); } catch (e) { gu = null; }
+      var ar = await autoAllocateEndurance(gu);
+      if (ar && ar.ok) return { ok: true, code: 'E_TUT_ALLOC', step: ti.step, amount: ar.amount };
+      if (ar && ar.code === 'E_ALLOC_NO_POINTS') return { ok: false, code: 'E_TUT_ALLOC_NOPTS', step: ti.step };
+      if (ar && ar.code === 'E_ALLOC_MANUAL') {
+        log('info', '教程', '教程要分配属性点，但设置里选了「自己加点」：这步留给你自己点（脚本不替你决定投哪项）');
+        return { ok: false, code: 'E_TUT_NEEDS_POINTS', step: ti.step };
+      }
+      return { ok: false, code: (ar && ar.code) || 'E_TUT_ALLOC_FAIL', step: ti.step, note: (ar && ar.note) || '' };
+    }
+    // ② 离开战场：这步没有 pulse 也没有按钮，只有回 dashboard 才推进
+    if (/离开战场|离开本页/i.test(txt)) {
+      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：回 dashboard（卡片要求离开战场）');
+      try { location.href = '/zh-CN/dashboard'; } catch (e) { }
+      return { ok: true, code: 'E_TUT_GO_DASH', step: ti.step };
+    }
+    // ③ 关闭此窗口：实测 Esc（合成的和 CDP 真键都试过）都不推进；点那层半透明遮罩才把上一步开的弹窗关掉
+    if (/关闭此窗口|关闭窗口|关掉这个窗口|close this window/i.test(txt)) {
+      var backdrops = [].slice.call(document.querySelectorAll('div.fixed.inset-0')).filter(function (e) {
+        var c = String(e.className || '');
+        if (!/bg-black|backdrop-blur/.test(c)) return false;
+        if (/onboarding-tour/.test(c)) return false;          // 教程自己的容器不算
+        return tutVisible(e);
+      });
+      var bd = backdrops[backdrops.length - 1];                // 最上面那层
+      if (bd) {
+        tutRealClick(bd);
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：点了遮罩层关掉挡住的弹窗');
+        return { ok: true, code: 'E_TUT_BACKDROP', step: ti.step };
+      }
+      ['keydown', 'keyup'].forEach(function (kt) {
+        document.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+        if (card) card.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      });
+      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：没有遮罩层，按 Esc 关卡片');
+      return { ok: true, code: 'E_TUT_ESC', step: ti.step };
+    }
+    // ④ 卡片自己的按钮：卡片上的按钮都是教程控件（「明白了 / 稍后 / 我找到了 / 查看我的后续步骤」…），
+    //    唯一不点的是「跳过教程」（跳过会丢掉教程奖励，不能脚本替用户决定）。先按常用词挑，挑不到就取第一个非跳过按钮。
+    var bs = card ? [].slice.call(card.querySelectorAll('button')) : [];
+    var cardBtns = bs.filter(function (b) {
+      var btx = String(b.innerText || '').replace(/\s+/g, ' ').trim();
+      return btx && !/跳过/.test(btx) && tutVisible(b);
+    });
+    var cardBtn = cardBtns.filter(function (b) {
+      return TUT_CARD_WORDS.test(String(b.innerText || '').replace(/\s+/g, ' ').trim());
+    })[0] || cardBtns[0];
+    if (cardBtn) {
+      var what4 = String(cardBtn.innerText || '').replace(/\s+/g, ' ').trim();
+      tutRealClick(cardBtn);
+      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：点了卡片上的「' + what4 + '」');
+      return { ok: true, code: 'E_TUT_CARD_CLICK', step: ti.step, clicked: what4 };
+    }
+    // ⑤ 高亮框对应的 anchor：认 anchor 就不用猜文字
+    var t = tutPulseAnchor();
+    if (t) {
+      var anchor = (t.getAttribute && t.getAttribute('data-onboarding-anchor')) || '';
+      var what5 = String(t.innerText || (t.getAttribute && t.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
+      if (anchor || t.tagName === 'BUTTON') {
+        tutRealClick(t);
+        var label = anchor || what5.slice(0, 24);
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：点了「' + label + '」' + (what5 ? '' : '（无文字）'));
+        return { ok: true, code: 'E_TUT_CLICK', step: ti.step, clicked: label };
+      }
+      return { ok: false, code: 'E_TUT_UNKNOWN_TARGET', step: ti.step, note: '亮起的不是按钮也不是 anchor：' + (t.tagName + ' ' + what5.slice(0, 30)) };
+    }
+    return {
+      ok: false, code: 'E_TUT_NO_TARGET', step: ti.step,
+      note: '这一步既没有高亮目标也没有可点的按钮：' + txt.replace(/\s+/g, ' ').slice(-70)
+    };
+  }
+
+  async function tutAuto(maxIter) {
+    if (AUTO.tutRunning) return { ok: false, code: 'E_TUT_BUSY' };
+    AUTO.tutRunning = true;
+    var steps = 0, stuck = 0, lastKey = null, acts = [];
+    var lim = maxIter || 24;
+    try {
+      for (var i = 0; i < lim; i++) {
+        var ti = tutInfo();
+        if (!ti.on) {
+          log('ok', '教程', '新手教程已做完（脚本自己点了 ' + steps + ' 次，最后一处：' + (acts[acts.length - 1] || '-') + '）');
+          return { ok: true, code: 'E_TUT_DONE', steps: steps, acts: acts };
+        }
+        var key = String(ti.step) + '/' + String(ti.total) + '|' + String(ti.text || '').slice(0, 40);
+        if (key === lastKey) stuck++; else { stuck = 0; lastKey = key; }
+        if (stuck >= 2) {
+          log('warn', '教程', '教程卡住不动了（第 ' + ti.step + '/' + ti.total + ' 步）：' + String(ti.text || '').replace(/\s+/g, ' ').slice(-70)
+            + ' —— 这一步站点要的是「真人点击」（脚本发的合成事件它不认），亮起的地方手点一下就过。');
+          return { ok: false, code: 'E_TUT_STUCK', step: ti.step, steps: steps, acts: acts };
+        }
+        var r = await tutAutoStep();
+        steps++;
+        acts.push((r && r.code) || '?');
+        if (!r || !r.ok) {
+          if (r && r.code === 'E_TUT_NEEDS_POINTS') return { ok: false, code: r.code, step: ti.step, steps: steps, acts: acts };
+          log('warn', '教程', '教程这一步脚本做不了：' + ((r && (r.note || r.code)) || '未知原因'));
+          return { ok: false, code: (r && r.code) || 'E_TUT_FAIL', step: ti.step, steps: steps, acts: acts };
+        }
+        await new Promise(function (x) { setTimeout(x, 2600); });
+      }
+      log('warn', '教程', '教程还有步骤没走完（已点 ' + steps + ' 次，到上限 ' + lim + '），再看一眼面板');
+      return { ok: false, code: 'E_TUT_MAX', steps: steps, acts: acts };
+    } finally {
+      AUTO.tutRunning = false;
+    }
   }
 
   var BREAD_PANEL_ROWS = [
@@ -7712,7 +7914,8 @@ function buildPurchaseRows(input) {
         var ti = tutInfo();
         if (ti.on) {
           ctrl = '<span class="ecl-sub">第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步</span>'
-            + '<button data-act="tutNext" class="ecl-btn sm" style="margin-left:6px">推进</button>'
+            + '<button data-act="tutAuto" class="ecl-btn sm" style="margin-left:6px" title="脚本自己把教程走完（会真实打点、投属性点、接一次快递单）">自动做完</button>'
+            + '<button data-act="tutNext" class="ecl-btn sm" style="margin-left:4px">推进</button>'
             + (ti.canSkip ? '<button data-act="tutSkip" class="ecl-btn sm" style="margin-left:4px">跳过</button>' : '');
         } else {
           ctrl = '<span class="ecl-sub">没在教程里（已完成或已跳过）</span>';
@@ -8395,6 +8598,7 @@ function buildPurchaseRows(input) {
     SUPPLY_LOG: '今日补给耗尽：Q5 0、Q4 0，Q1 只用于训练不解体力（医疗包仅升级掉落，不可购买）——等明天重置或去市场买面包',
     MAX_ROUNDS: 200,           // 单轮循环上限，防死循环
     running: false, step: 'idle', code: '', note: '', startedAt: 0,
+    tutRunning: false,         // 新手教程自动做：同一时间只跑一条循环（面板按钮可能被连点）
     trained: 0, donated: 0, foods: 0, medics: 0, claims: 0, beats: 0, lastBeatAt: 0,
     writes: 0,        // 本轮已发写请求数（406 量化用）
     donateRefillTried: false,  // 本轮捐面包补货只试一次
@@ -9364,6 +9568,16 @@ function buildPurchaseRows(input) {
       if (cfg.p1 && cfg.p1.autoWork === true) {
         try { var wk0 = await autoWorkTick(gu); if (wk0 && wk0.code) log('info', '工作', '自动工作：' + (wk0.note || wk0.code)); }
         catch (e) { log('warn', '工作', '自动工作异常：' + ((e && e.message) || e)); }
+      }
+      // 2026-12-08：新手教程自动做（设置里勾了 tutAuto 才跑；没勾就只留面板上的「自动做完」按钮）
+      if (cfg.p1 && cfg.p1.tutAuto === true) {
+        try {
+          var ti0 = tutInfo();
+          if (ti0 && ti0.on) {
+            var ta0 = await tutAuto();
+            if (ta0 && ta0.code) log('info', '教程', '自动做教程：' + (ta0.code + (ta0.steps ? ('（点了 ' + ta0.steps + ' 次）') : '')));
+          }
+        } catch (e) { log('warn', '教程', '自动做教程异常：' + ((e && e.message) || e)); }
       }
       if (alloc && (alloc.code === 'E_ALLOC_UNVERIFIED' || alloc.code === 'E_ANTIBOT_406'
         || alloc.code === 'E_TOKEN_EXPIRED_401' || alloc.code === 'E_FORBIDDEN_403')) {
@@ -12047,7 +12261,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew, weapons: warWeapons, pick: warPickWeapon, dm: WAR_WEAPON_DM, questPlan: warQuestPlan },
     // 2026-12-08 导购（倒卖）：入口、扫价、判买/判卖、机票选择与下单、日志
     guide: { enter: guideEnter, scan: guideScanTick, hist: guideHistOf, buyJudge: guideBuyJudge, sellJudge: guideSellJudge, sum: function () { return guideCfg().sum; }, stash: function () { return (guideCfg().stash || []); }, log: glogArr, logText: function () { return glogArr().map(function (x) { return x.msg; }).join('\n'); }, ladder: guideTicketLadder, pickTicket: guidePickTicket, buyTicket: guideBuyTicket, offers: guideOffers, vat: guideVatOf, spread: guideSpread },
-    tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
+    tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget, auto: tutAuto, step: tutAutoStep },  // 2026-12-08：auto/step 真机实测后加的（教程两段 8+11 步）
       restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
     trainWrite: trainWrite,
