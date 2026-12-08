@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.20
+// @version      0.6.21
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.20';
+  var VERSION = '0.6.21';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -52,10 +52,20 @@
       return (o && o.v && o.src && typeof o.src === 'string' && o.src.length > 20000) ? o : null;
     } catch (e) { return null; }
   }
+  // 2026-12-08：补丁键是「更新落点」，但旧补丁会把新版顶掉（实测：TM 里装了 0.6.21，
+  //   patch 还留着 0.6.20-h29 ⇒ 页面实际跑旧源码，「设置又被固定死」的修复被整吃掉）。
+  //   判据：只认基线版本不低于当前 VERSION 的补丁（同基线的 h1/h2 这类照常允许）。
+  function patchBaseVer(v) { return String(v == null ? '' : v).split(/[-+ ]/)[0]; }
+  function patchNotOlderThan(ver) {
+    var base = patchBaseVer(ver);
+    if (!base) return false;
+    if (base === String(VERSION)) return true;
+    try { return cmpVer(base, String(VERSION)) >= 0; } catch (e) { return false; }
+  }
   try {
     var W1 = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
     var __pt = readPatch();
-    if (__pt && String(__pt.v) !== String(VERSION) && W1.__ECL_PATCH_RAN__ !== String(__pt.v)) {
+    if (__pt && String(__pt.v) !== String(VERSION) && patchNotOlderThan(__pt.v) && W1.__ECL_PATCH_RAN__ !== String(__pt.v)) {
       W1.__ECL_PATCH_RAN__ = String(__pt.v);      // 同一个补丁只顶替一次，防死循环
       (0, eval)(__pt.src);                        // 新版自己会抢锁、自己 setBooted
       return;
@@ -445,6 +455,7 @@
   };
   var cfgFirstRun = false;
   var cfgFirstRunCandidate = false;
+  var cfgAccApplied = false;  // 2026-12-08：账号存档是否已经套回内存（见 cfgApplyFromStore）
   var loadDiag = {};          // 2026-12-08：loadCfg 现场快照，只为验证「新用户默认全关」
 
   var cfg = loadCfg();
@@ -512,6 +523,26 @@
       }
     });
     return target;
+  }
+  // 2026-12-08 真机实测到的根因（用户反复说的「设置又被固定死」）：
+  //   loadCfg() 只在 document-start 跑一次，那时 accId 还是 null，accKey() 返回 'pending'，
+  //   读的是 ecl:v1:pending:cfg（迁移完就没了）⇒ 内存里一直是 DEFAULTS；
+  //   账号确定之后**没有任何代码**把 ecl:v1:<accId>:cfg 套回来，
+  //   于是「面板改了、磁盘也存了，一刷新又回默认」。
+  //   修法：账号一确定就把账号存档套回内存（在 migratePending 合并完 pending 编辑之后调用）。
+  function cfgApplyFromStore() {
+    if (!state.accId) return false;
+    if (cfgAccApplied) return false;
+    var saved = rawGet(keyFor('cfg'));
+    if (!saved || typeof saved !== 'object') return false;
+    cfgAccApplied = true;
+    var merged = deepAssign(clone(DEFAULTS), saved);
+    if (!merged.modules || typeof merged.modules !== 'object') merged.modules = clone(DEFAULTS.modules);
+    if (!merged.domSelectors || typeof merged.domSelectors !== 'object') merged.domSelectors = clone(DEFAULTS.domSelectors);
+    deepAssign(cfg, merged);       // 原地套回：保持 cfg 对象引用不变（调试面/闭包都指着它）
+    loadDiag.appliedAccCfg = true;
+    try { renderSafe(); } catch (e) { }
+    return true;
   }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function deepAssign(dst, src) {
@@ -1015,6 +1046,7 @@
       if (id !== state.accId) {
         state.accId = id;
         migratePending();
+        try { cfgApplyFromStore(); } catch (e) { }   // 2026-12-08：账号存档套回内存（否则刷新即回默认）
         writeExitMark(state.exit || 'unclean');
         log('info', '账号', '识别账号 #' + id + (data.username ? '（' + data.username + '）' : ''));
       }
@@ -11750,7 +11782,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     readIpMap: readIpMap,
     backoffPlan: backoffPlan,
     setToken: function (t) { absorbAuth(/^Bearer\s/i.test(t) ? t : 'Bearer ' + t); return state.token ? 'ok' : 'fail'; },
-    setAcc: function (id) { state.accId = String(id); migratePending(); return state.accId; },
+    setAcc: function (id) { state.accId = String(id); migratePending(); try { cfgApplyFromStore(); } catch (e) { } return state.accId; },
     releaseRiskLock: releaseRiskLock,
     confirmIp: confirmIp,
     mount: mountPanel,
