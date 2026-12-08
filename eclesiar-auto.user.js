@@ -90,7 +90,12 @@
     '/account/mine/builds': 'GET',
     '/account/mine/skills/mining': 'GET',
     '/account/mine/skills/building': 'GET',
-    '/account/mine/skills/military': 'GET'
+    '/account/mine/skills/military': 'GET',
+    // 2026-12-08：战役读侧补两条白名单。warSummary/warList 一直调这两个真实接口，
+    // 但 READ_SPEC 里没有它们 ⇒ 一律被 apiRead 拒绝（E_WAR_SUMMARY / E_WAR_LIST），
+    // 面板与调试面永远读不到战场数据（这才是「战役没真机跑通」的第一层原因）。
+    '/war/declarations': 'GET',
+    '/war/summary': 'GET'
   };
 
   // 写接口样本：只用于「拒绝并解释」时给出更清楚的提示，不参与放行判断。
@@ -187,9 +192,10 @@
       //   allowQ1AsEnergy        false = Human 在 2026-12-04 口述「Q1 面包只做训练捐赠，不当补能」；
       //                                  本文件 AUTO 段那句注释同一条（两个独立证据源，不是抄的）
       //   maxBuyFeedbackFailures 2     = 连续买失败上限，到上限停手
-      //   goldSpendCap           null  = 留空＝**没授权**，不是无上限（Human 13:16 第 1 条「不填额度就默认不用黄金」）。
-      //                                 留空时究竟能花多少由 #45 判（STOP_NEEDS_HUMAN）；本卡不自行定义「留空等于多少」
-      //                                 ⇒ 本卡不花一分黄金，只把 null 这个状态如实写进产物（defaultBehaviorRef）
+      //   goldSpendCap           null  = 留空＝**有多少用多少**（2026-12-07 按实现对齐，不是「没授权」）。
+      //                                 实现口径见 autoSupplyBuy L5861–5865 / breadBuyPlan / SET_SPEC 三处（一致）；
+      //                                 填 0＝这一轮一分金币都不用；填数字＝这一轮的上限。
+      //                                 （旧稿「留空＝没授权」与实现互斥，已按实现合并，勿再改回）
       //   allowUseExistingNationalCurrency true = 开＝先用账号里已有的当地货币、只换差额（省黄金的一侧）；
       //                                 关＝一律全额兑换（多花黄金的一侧）。Human 13:16 第 1 条「有些用户可不想把黄金全用了」
       //                                 ⇒ 默认落在「更省黄金」的一侧；国家货币**没有任何额度项**（Human 13:16 第 2 条）
@@ -212,12 +218,23 @@
         useMedic: true,                          // Human 2026-12-07：默认用医疗包；设置里取消勾选则一个都不用
         useAdren: true,                          // Human 2026-12-07：肾上腺素（item 49）重置每日食物次数；不勾就一个不用
         autoResume: true,                        // Human 2026-12-06：自动续跑 —— 补给见底后按服务端恢复时刻自己再来一轮
+      // 2026-12-08 Human 第 3 条：练级模式里的「每天自动工作一次」，由用户自己勾（默认关，新用户尤其不动）
+      autoWork: false,                         // 没工作 → 自动找「能进 + 工资最高」的岗入职；已有工作 → 不动它，每天上班一次
+      waitForSupply: true,                     // Human 2026-12-08：食物次数用光时保持运行、静默等到恢复时刻（不写「已停止」日志）
         breadDonateMinBread: 5,
         buyQ1Target: 5,
         allowQ1AsEnergy: false,
         maxBuyFeedbackFailures: 2,
         goldSpendCap: null,
-        allowUseExistingNationalCurrency: true
+        allowUseExistingNationalCurrency: true,
+        // 战役用武器（2026-12-08 真机实测：赤手 403 伤害 / Q5 地面 2213 / Q5 空中 2520，每拳耗 1 件）
+        // 默认全关：用户自己要打战役才勾；勾了以后按 warWeaponPref 自动挑仓库里系数最高的一件
+        warUseWeapon: false,
+        warWeaponPref: 'best',        // best = 只看系数；weapon = 只用地面武器；air = 只用空中武器；数字 = 指定 item_id
+        warWeaponMinQ: 1,
+        // 2026-12-08 任务驱动（默认关）：打开后「任务要什么才做什么」——
+        //   任务要配送 → 即使快递开关没开也跑快递；跑够次数自动停。战役同理（warQuestPlan）。
+        questDriven: false
       }
     },
     autoRefreshSec: 1200,         // #161 默认 20 分钟自动巡检：不点任何按钮也会周期性取数（0 = 关闭）
@@ -258,7 +275,35 @@
     exec: { enabled: false, budgetLimitPln: null, planMaxAgeMs: 600000 },
     // P3 值班循环：modules.p3 默认关（无人值守是最后才开的东西）
     // liveWrites=false：三行写路径默认 dry-run，只打印「本会发什么」，一个请求都不发（#57）
-    p3: { stepDelayMs: 2500, maxRounds: 5, cooldownMs: 600000, sleepCapMs: 600000, beatMs: 30000, liveWrites: TEST_BUILD, jobsDailyCap: 1 }
+    p3: { stepDelayMs: 2500, maxRounds: 5, cooldownMs: 600000, sleepCapMs: 600000, beatMs: 30000, liveWrites: TEST_BUILD, jobsDailyCap: 1 },
+
+    // 2026-12-08 Human：导购（倒卖）。入口对外仍是「待开发」，实际靠赚金币模式里那颗「导购」
+    //   按钮连点 5 次进专属子页（进入动作不写任何日志，别人看不出入口）。
+    //   它的三条线各自独立：① 监控市场并自动买卖货 ② 倒货专用「仓库没票自动买机票」+ 机票品质
+    //   ③ 倒货路上吃面包（品质由用户填）。日志也单独一套（keyFor('glog')），不跟练级/赚金币混。
+    //   「倒货路上的吃面包/买机票」只管导购飞行用，跟设置里练级那套面包/机票是两回事。
+    guide: {
+      master: false,          // 总开关：开了就把练级/赚金币模式关掉
+      monitor: false,         // 监控市场（只算不写）
+      trade: false,           // 自动买卖货（写路径；还要求 tradeVerified=true 才真下单）
+      tradeVerified: false,   // 国内挂卖这条链路是否已真机验证过（没验证过一律不下单；2026-12-08 用户口径：不做跨国套利）
+      autoBuyTicket: false,   // 仓库没票 → 自动买（导购专用）
+      ticketQMin: 5,          // 导购买票：优先档
+      ticketQMax: 3,          // 导购买票：最低可接受档
+      eatBread: false,        // 倒货路上吃面包
+      breadQMin: 5,           // 导购吃面包：优先档（可填 1-5，Q1 只捐训练不食用）
+      breadQMax: 3,           // 导购吃面包：最低可接受档
+      budget: 50,             // 可用金币预算（G）：这一轮最多花多少
+      minMarginPct: 8,        // 最低利润率（扣完税之后）
+      minSupply: 3,           // 流动性门槛：买卖两边挂单量至少这么多
+      buyBelowPct: 25,        // 买入门槛：现价至少比 30 天均价低这么多 % 才买
+      minDays: 3,             // 历史至少要攒够几天才敢判"便宜"
+      scanEverySec: 180,      // 多久扫一次所在国盘口（玩家市场是实时的；0=只手动扫）
+      stash: [],              // 仓库待定：买了但不划算卖的货 [{item,q,cid,n,buyPrice,buyGold,at}]
+      sum: null,              // 累计账：{buyN,buyGold,sellN,sellGold,profitGold}
+      last: null,             // 最近一次计算结果（展示用，不落盘也行）
+      logMax: 200             // 导购日志保留条数
+    }
   };
 
   // ───────────────────────────── 存储层 ─────────────────────────────
@@ -333,19 +378,74 @@
       var v = rawGet(from);
       if (v !== undefined) {
         if (rawGet(to) === undefined) rawSet(to, v);
+        else if (name === 'cfg') {
+          // 2026-12-08 真机踩到：「设置又被固定死了」的真正原因 ——
+          //   页面刚开、accId 还没从心跳里读到时，面板写 cfg 落在 pending；
+          //   accId 一到，这里原来只会「to 已存在 → 直接丢掉 pending」，
+          //   于是刚才改的值被静默丢弃，重绘/刷新后看着就像被写死。
+          //   修法：只把「用户真的动过的键」并过去（对照 DEFAULTS 求差），绝不吞掉整份 pending。
+          if (rawGet(NS + ':pending:cfgUserEdit') !== undefined) {
+            try {
+              var tgt = rawGet(to);
+              tgt = (tgt && typeof tgt === 'object') ? tgt : {};
+              cfgMergeUserEdits(DEFAULTS, v, tgt);
+              rawSet(to, tgt);
+            } catch (e) { }
+          }
+        }
         else if (name === 'state' && v && typeof v === 'object' && v.exit) {
           // 账号键已有 state：只合并退出标记，避免 pending 上的 unclean 丢失
-          var tgt = rawGet(to);
-          tgt = (tgt && typeof tgt === 'object') ? tgt : {};
-          tgt.exit = v.exit; tgt.exitAt = v.exitAt;
-          rawSet(to, tgt);
+          var tgt2 = rawGet(to);
+          tgt2 = (tgt2 && typeof tgt2 === 'object') ? tgt2 : {};
+          tgt2.exit = v.exit; tgt2.exitAt = v.exitAt;
+          rawSet(to, tgt2);
         }
         rawDel(from);
       }
     });
+    try { rawDel(NS + ':pending:cfgUserEdit'); } catch (e) { }
+    // 2026-12-08：账号已知后才有资格判「首次运行」（见 firstRunProfileApply 的注释）
+    try { if (typeof firstRunProfileApply === 'function') firstRunProfileApply(); } catch (e) { }
   }
 
   // ───────────────────────────── 配置 ─────────────────────────────
+
+  // 2026-12-08 用户口径：**新注入脚本的用户默认全关**（设置里所有勾选项默认不勾），
+  // 只有他自己在设置里勾上，才按他的习惯跑。判定标准只有一条：本账号有没有存过 cfg。
+  // 存过（含我们自己的 64919/65009/65026）→ 完全按他存的那份走，本表一行都不生效。
+  // 不生效的项（刻意保留）：ipConflictGuard（多号同出口保护，是护栏不是动作）、
+  //   allowUseExistingNationalCurrency（省黄金的一侧，关掉反而多花钱）、p1.uiTrain（只是方法不是开关）。
+  var FIRST_RUN_OFF = {
+    master: false,
+    modules: { p0: true, p1: false, p2: false, p3: false },
+    autoRefreshSec: 0,
+    // 2026-12-08 用户口径（m02137）：新用户默认不勾，老用户保持习惯。
+    //   questAuto / dailyAuto 原来用 `=== false 才算关`（undefined 当开），等于新用户一进来就勾着，
+    //   和「新注入默认不勾」冲突 ⇒ 首次档案里显式写 false，面板那两个勾自然显示未勾。
+    //   老用户存过 cfg 就完全不读这张表，他们原来的 undefined/true 一律照旧（= 继续当开）。
+    ui: { questAuto: false, dailyAuto: false },
+    p1: {
+      liveWrites: false,
+      bread: {
+        eatWhenNoEnergy: false,
+        autoBuyTicket: false,
+        breadBuyWhenEmpty: false,
+        buyQ1AfterTrain: false,
+        autoRestock: false,
+        useMedic: false,
+        useAdren: false,
+        autoResume: false,
+        autoWork: false
+      }
+    },
+    p2x: { live: false },
+    p3: { liveWrites: false },
+    // 2026-12-08 Human：导购是新功能，新用户同样默认全关（连总开关都不开，等于看不到也进不去用）
+    guide: { master: false, monitor: false, trade: false, autoBuyTicket: false, eatBread: false }
+  };
+  var cfgFirstRun = false;
+  var cfgFirstRunCandidate = false;
+  var loadDiag = {};          // 2026-12-08：loadCfg 现场快照，只为验证「新用户默认全关」
 
   var cfg = loadCfg();
 
@@ -354,9 +454,65 @@
     var c = deepAssign(clone(DEFAULTS), saved || {});
     if (!c.modules || typeof c.modules !== 'object') c.modules = clone(DEFAULTS.modules);
     if (!c.domSelectors || typeof c.domSelectors !== 'object') c.domSelectors = clone(DEFAULTS.domSelectors);
+    // 判定「刚装上」：账号作用域的四类键（cfg/state/log/ledger）一个都没有。
+    // 不能拿 NS 前缀一刀切——ph、shared:ipmap、patch、promo、mh:pct 都是本脚本在别的时机写的，
+    // 会把「刚装上」误判成老用户（2026-12-08 真机踩到 anyEcl 恒为 true）。
+    if (!saved) {
+      var anyEcl = false;
+      try {
+        for (var li = 0; li < localStorage.length; li++) {
+          var lk = localStorage.key(li) || '';
+          if (/^ecl:v1:(?:[0-9]+|pending):(?:cfg|state|log|ledger)$/.test(lk)) { anyEcl = true; break; }
+        }
+      } catch (e) { anyEcl = true; }   // 读不到就按老用户处理，绝不误关
+      loadDiag = { saved: !!saved, anyEcl: anyEcl, accKeyAtLoad: accKey(), lsCount: localStorage.length };
+      if (!anyEcl) {
+        cfgFirstRun = true;
+        cfgFirstRunCandidate = true;
+        c = deepAssign(c, clone(FIRST_RUN_OFF));
+        try { rawSet(keyFor('cfg'), c); } catch (e) { }
+      }
+    }
     return c;
   }
-  function saveCfg() { rawSet(keyFor('cfg'), cfg); }
+  // 账号已知后调用：本键仍然没 cfg 且没有任何账号痕迹 → 套全关并落盘
+  function firstRunProfileApply() {
+    if (!state.accId) return false;
+    if (rawGet(keyFor('cfg')) !== undefined) return false;
+    // 兜底：这个账号只要留下过任何脚本痕迹（state/log），就不是「刚注入」，按老用户走
+    if (rawGet(keyFor('state')) !== undefined || rawGet(keyFor('log')) !== undefined) return false;
+    cfg = deepAssign(cfg, clone(FIRST_RUN_OFF));
+    cfgFirstRun = true;
+    cfgFirstRunCandidate = false;
+    try { saveCfg(); } catch (e) { }
+    try {
+      log('warn', '启动', '首次使用：总开关与所有自动化开关默认关闭（要跑请先在面板勾总开关，再到设置里逐项勾选）');
+    } catch (e) { }
+    return true;
+  }
+  function saveCfg() {
+    rawSet(keyFor('cfg'), cfg);
+    // 2026-12-08：账号还没确认时写的 cfg 落在 pending 名下，必须留个「这是用户手动改的」记号，
+    //   否则 accId 一到，migratePending 会把它当脏数据丢掉（真机现象：设置看着改成功了，刷新又复原）。
+    if (!state.accId) { try { rawSet(NS + ':pending:cfgUserEdit', Date.now()); } catch (e) { } }
+  }
+  // 只把「用户真的动过的键」从 edited 并进 target：以 base(DEFAULTS) 为基准求差。
+  //   这样即使 pending 里还混着首次运行的全关档案，也不会把老账号的开关一把关掉。
+  function cfgMergeUserEdits(base, edited, target) {
+    if (!edited || typeof edited !== 'object') return target;
+    Object.keys(edited).forEach(function (k) {
+      var ev = edited[k], bv = base ? base[k] : undefined;
+      var same = false;
+      try { same = JSON.stringify(ev) === JSON.stringify(bv); } catch (e) { same = false; }
+      if (ev && typeof ev === 'object' && !Array.isArray(ev)) {
+        var tv = (target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])) ? target[k] : {};
+        target[k] = cfgMergeUserEdits(bv && typeof bv === 'object' ? bv : {}, ev, tv);
+      } else if (!same) {
+        target[k] = ev;
+      }
+    });
+    return target;
+  }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function deepAssign(dst, src) {
     if (!src || typeof src !== 'object') return dst;
@@ -2292,7 +2448,12 @@ function buildPurchaseRows(input) {
       }
       else if (act === 'mineRun') { mineAvailable().then(function (r) { log(r.ok ? 'ok' : 'warn', '挖金矿', r.ok ? ('读到 ' + r.rows.length + ' 个矿区') : (r.note || '读不到')); }).catch(function (e) { log('warn', '挖金矿', (e && e.message) || ''); }); }
       else if (act === 'courierRun') { courierScan().then(function (r) { log(r.ok ? 'ok' : 'warn', '快递', r.ok ? ('今天 ' + r.today + '/' + r.limit + ' 单 · 值得做 ' + (r.worthCount || 0) + ' 单') : (r.note || '读不到')); }).catch(function (e) { log('warn', '快递', (e && e.message) || ''); }); }
-      else if (act === 'guideRun') { log('info', '导购', '待开发'); }
+      // 2026-12-08 Human：对外仍是「待开发」，实际连点 5 次进导购子页；这个动作**不写任何日志**
+      else if (act === 'guideRun') { guideTap(); }
+      // 导购子页自己的按钮
+      else if (act === 'guideScan') { guideScanTick(true).catch(function () { }); }
+      else if (act === 'guideLogClear') { glogClear(); }
+      else if (act === 'guideLogPage') { cfg.guide = cfg.guide || {}; cfg.guide.logOpen = !cfg.guide.logOpen; saveCfg(); renderGuideSec(); }
       else if (act === 'setCountry') { setCountryById(homeCountryId()).then(function (r) { if (!r.ok) log('warn', '国家', '没换：' + r.code); }).catch(function (e) { log('warn', '国家', String((e && e.message) || e)); }); }
       else if (act === 'tutNext') { tutAdvance().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
       else if (act === 'tutSkip') { tutSkip().catch(function (e) { log('warn', '教程', String((e && e.message) || e)); }); }
@@ -2307,6 +2468,10 @@ function buildPurchaseRows(input) {
     el.root.addEventListener('change', function (ev) {
       var t = ev.target;
       if (!t || !t.getAttribute) return;
+      // 2026-12-08 Human：导购子页的开关 / 输入（独立一套，不跟练级的面包机票混）
+      if (t.getAttribute('data-gd') || t.getAttribute('data-gdi')) {
+        if (guideCfgChange(t)) return;
+      }
       // 2026-12-06 Human：任务开关 = 扫 + 领 + 做，全绑在这一个开关上，不再摆按钮
       if (t.getAttribute('data-qauto')) {
         cfg.ui = cfg.ui || {};
@@ -2413,9 +2578,12 @@ function buildPurchaseRows(input) {
       if (!k) return;
       var row = null;
       for (var i = 0; i < BREAD_PANEL_ROWS.length; i++) { if (BREAD_PANEL_ROWS[i].k === k) { row = BREAD_PANEL_ROWS[i]; break; } }
-      // 2026-12-07：qdirbuy 一行里有 buyQMin / buyQMax 两个子控件，k 不等于行 key，
-      // 必须在这里补一个占位 row，否则下面直接 return（真的踩过：改了没反应）
+      // 2026-12-07：qdirbuy / qdir / tqdir 三行都是「一行两个子控件」，子控件的 k 不等于行 key，
+      // 必须在这里补占位 row，否则下面 `if (!row) return` 会把改动直接丢掉（真的踩过：改了没反应、返回主界面又复原）。
+      // 2026-12-08 补：breadQMin/breadQMax 与 ticketQMin/ticketQMax 原来是漏的（吃面包顺序、机票Q 两个区间格子改不动）。
       if (!row && (k === 'buyQMin' || k === 'buyQMax')) row = { k: 'buyQList', t: 'qdirbuy' };
+      if (!row && (k === 'breadQMin' || k === 'breadQMax')) row = { k: 'breadQDir', t: 'qdir' };
+      if (!row && (k === 'ticketQMin' || k === 'ticketQMax')) row = { k: 'ticketQDir', t: 'tqdir' };
       if (!row) return;
       if (!cfg.p1) cfg.p1 = {};
       if (!cfg.p1.bread) cfg.p1.bread = {};
@@ -2492,6 +2660,13 @@ function buildPurchaseRows(input) {
         cfg.p1.autoResume = (t.checked === true);
         saveCfg();
         log('info', 'AUTO', cfg.p1.autoResume ? '自动续跑已开启：补给见底后按恢复时刻自动再来一轮' : '自动续跑已关闭：补给见底就停，等你手动点「开始」');
+        renderSafe(); return;
+      }
+      // 2026-12-08 Human 第 3 条：练级模式的「每天自动工作一次」
+      if (k === 'autoWork') {
+        cfg.p1.autoWork = (t.checked === true);
+        saveCfg();
+        log('info', '工作', cfg.p1.autoWork ? '每天自动工作一次已开启：每天上班一次（没工作会先找「能进、工资最高」的岗位入职）' : '每天自动工作一次已关闭：不会再动工作');
         renderSafe(); return;
       }
       // 2026-12-07 Human：设置里的「写上限/轮」删除（填数字在日常里看不出差别），改成内部固定 55 次
@@ -2874,6 +3049,8 @@ function buildPurchaseRows(input) {
     // 2026-12-06 Human：战役里的市场类动作（买地面武器这类）也能自动做，但会花钱 ⇒ 默认关，由人决定
     { k: 'questActions', t: 'bool', label: '战役自动做动作', s: 1, hint: '现在支持「在商品市场买 N 件地面武器」这类采购动作：先凑单算当地币总价，钱不够只按差额换汇，再下单。会花钱（几十 PLN 级别），默认关' },
     { k: 'autoResume', t: 'bool', label: '自动续跑', s: 1, hint: '补给见底（食物次数用完 / 没医疗包）时别一直停着：按服务端下一次恢复的时刻自动再来一轮（默认开）' },
+    // 2026-12-08 Human 第 3 条：练级模式加一项「每天自动工作一次」，勾了才去；不勾永远不碰工作
+    { k: 'autoWork', t: 'bool', label: '每天自动工作一次', s: 1, hint: '勾上＝每天上班一次（+2 经验 + 工资）：已经有工作就保持不动、直接去上班；还没工作就自动找一个「现在能进、工资最高」的岗位入职后再上班。不勾＝永远不动工作' },
     { k: 'allowUseExistingNationalCurrency', t: 'bool', label: '优先用当地币', s: 1 },
     // 2026-12-06 Human 第 3 条：兑换码不进默认值（码会失效、会出新码），只留在设置里手填
     { k: 'promo', t: 'text', label: '兑换码', s: 1, hint: '多个用逗号或空格分开；领过的记在本地不会重复请求' },
@@ -3677,36 +3854,32 @@ function buildPurchaseRows(input) {
     }
     // 2026-12-07 Human：奖励只按「Q<tkq> 的均价」补票钱 —— 所以飞的时候要用「总成本最低」的那档，
     //   而不是让服务端默认挑最好的一档（Q5 往往比 Q3 贵一倍，差价全是我们自己补贴）
-    async function bestLegQ(map) {
-      // 2026-12-07 Human：成本口径是「全国 Q3 最低市价 × 张数」，所以实飞不能挑比这个价更贵的票档
-      var q3m = null;
-      try { q3m = await q3MarketLow(); } catch (e) { }
-      var q3cap = (q3m && q3m.ok) ? Number(q3m.unitGold) : null;
-      if (q3cap != null) out.legCap = q3cap;
+    // 2026-12-08 用户口径：「用Q几的机票」只认设置里手填的区间（parseTicketQs 的方向就是优先级）。
+    //   原来的 bestLegQ 按「总成本（票价 + 耗能折金）最低」自选档位、找不到票还把 q=0 交回服务端
+    //   自动挑——这两种都是脚本替用户决定，已删除。现在只做一件事：按用户顺序取第一档仓里有货的。
+    function ticketRangeText() {
+      var qs = parseTicketQs();
+      return '[' + qs.map(function (x) { return 'Q' + x; }).join(' → ') + ']';
+    }
+    function pickLegQ(map) {
+      var qs = parseTicketQs();
+      for (var i = 0; i < qs.length; i++) {
+        var q = Number(qs[i]);
+        if (cargoTkQ && q === cargoTkQ) continue;   // 要交的货票不许烧
+        if (Number(map[q] || 0) > 0) return q;
+      }
+      return null;
+    }
+    // 只算钱，用来在面板/日志里诚实报出这一趟花了多少；不再参与「用哪档」的决定。
+    async function legCostOf(q) {
       var destIdX = Number((mm.destination && mm.destination.country_id) || 0) || null;
       var planO = null, planD = null;
       try { planO = await travelPlanTo(originId0 || hereId0); } catch (e) { }
       try { planD = destIdX ? await travelPlanTo(destIdX) : null; } catch (e) { }
-      var dd = (planD && tkq0) ? optOf(planD, tkq0) : null;   // 交货那段用接单送的同档票，只出耗能
-      var best = null;
-      for (var qc = 1; qc <= 5; qc++) {
-        if (Number(map[qc] || 0) <= 0) continue;
-        if (cargoTkQ && qc === cargoTkQ) continue;
-        var oo = optOf(planO, qc);
-        if (!oo) continue;
-        var costC = oo.total + (dd ? dd.energy : 0);
-        // 口径价只是决策基准；Q3 全市场最低往往买不到（本地盘口更贵），所以这里只做参考、
-        //   仍然按「总成本（票价 + 耗能折算）最低」挑档，真实花多少由各档自己的 total 决定
-        if (!best || costC < best.cost) best = { q: qc, cost: costC, ticket: oo.ticket, energy: oo.energy };
-      }
-      if (best) { out.legPick = best; return best.q; }
-      return null;
-    }
-    async function pickLegQ(map) {
-      var cheap = await bestLegQ(map);
-      if (cheap != null) return cheap;
-      if (cargoTkQ) { for (var q5 = 5; q5 >= 1; q5--) { if (q5 === cargoTkQ) continue; if (Number(map[q5] || 0) > 0) return q5; } return null; }
-      return null;
+      var oo = planO ? optOf(planO, q) : null;
+      var dd = (planD && q) ? optOf(planD, q) : null;
+      if (!oo) return null;
+      return { q: q, cost: oo.total + (dd ? dd.energy : 0), ticket: oo.ticket, energy: oo.energy, note: '票档由设置决定，这里只算钱' };
     }
     if (cargoTkQ) {
       var m0 = await ticketInvCount(true);
@@ -3720,15 +3893,30 @@ function buildPurchaseRows(input) {
       }
     }
     var invMap0 = await ticketInvCount(true);
-    var legQ0 = await pickLegQ(invMap0);
-    if (legQ0 == null && !cargoTkQ) {
-      // 2026-12-07 Human：口径价（全国 Q3 最低）通常买不到（真机：全国 0.119 / 本地 0.174），所以不硬停；
-      //   bestLegQ 已按总成本最低挑过，这里兜底交回服务端。真实花多少由面板的「真实净值」那一段诚实列出来。
-      legQ0 = 0;
+    var legQ0 = pickLegQ(invMap0);
+    if (legQ0 != null) { try { out.legPick = await legCostOf(legQ0); } catch (e) { } }
+    // 2026-12-08 用户口径：区间里没票 → 先去买（全球比价，同上「自动买机票」开关），买到了再接着飞。
+    if (legQ0 == null && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoBuyTicket === true) {
+      try {
+        var bt0 = await courierBuyTickets(2, tkq0 || null, { destCountry: Number((mm.destination && mm.destination.country_id) || 0) || null });
+        out.buyTickets = bt0;
+        if (bt0 && bt0.ok) {
+          invMap0 = await ticketInvCount(true);
+          legQ0 = pickLegQ(invMap0);
+          if (legQ0 != null) { try { out.legPick = await legCostOf(legQ0); } catch (e) { } }
+        }
+      } catch (e) { out.buyTicketsErr = String(e); }
     }
     if (originId0 && originRegion && hereId0 !== originId0) {
       try {
-        if (legQ0 && out.legPick) log('info', '赚金币', '快递 #' + id + ' 飞出发国这一段用 Q' + legQ0 + ' 票（总成本 ' + fmtNum(out.legPick.cost) + ' G；票补按 Q' + (tkq0 || '?') + ' 均价算）');
+        if (legQ0 == null) {
+          // 2026-12-08 用户口径：区间里没票就停在这一步，不再把 q=0 交回服务端自动挑票档。
+          out.code = 'E_COURIER_NO_TICKET_IN_RANGE';
+          out.note = '你填的机票档位 ' + ticketRangeText() + ' 里没有可用机票（要交的货票 Q' + (cargoTkQ || '?') + ' 不许烧）：先在机票区买票，或者改设置里的档位';
+          log('warn', '赚金币', '快递 #' + id + ' 先不飞：' + out.note);
+          return out;
+        }
+        if (out.legPick) log('info', '赚金币', '快递 #' + id + ' 飞出发国这一段用 Q' + legQ0 + ' 票（你填的区间 ' + ticketRangeText() + ' 里第一档有货的；总成本 ' + fmtNum(out.legPick.cost) + ' G；票补按 Q' + (tkq0 || '?') + ' 均价算）');
         var tv0 = await travelTo(originRegion, legQ0);
         out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null, ticket: (tv0 && tv0.ticket) });
         try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
@@ -3772,6 +3960,14 @@ function buildPurchaseRows(input) {
     } catch (e) { }
     if (destRegion) {
       try {
+        if (!legQ1) {
+          // 2026-12-08 用户口径：交货这一段要飞，但用户填的档位里没有可用的票 —— 停在这里，
+          //   不拿 q=0 让服务端自己挑（那等于脚本替用户决定用哪档票）。
+          out.code = 'E_COURIER_NO_TICKET_IN_RANGE';
+          out.note = '交货要飞一段，但你填的机票档位 ' + ticketRangeText() + ' 里没有可用机票（货票 Q' + (cargoTkQ || '?') + ' 不许烧）：先补票再交货';
+          log('warn', '赚金币', '快递 #' + id + ' 停在出发国：' + out.note);
+          return out;
+        }
         var tv = await travelTo(destRegion, legQ1);
         out.steps.push({ step: 'travel', region: destRegion, code: (tv && tv.code) || null, ticket: (tv && tv.ticket) });
         if (!tv || !tv.ok) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = (tv && tv.code) || ''; return out; }
@@ -3842,6 +4038,35 @@ function buildPurchaseRows(input) {
       return r;
     } catch (e) { log('warn', 'AUTO', '提交验证码失败：' + String((e && e.message) || e)); return { ok: false }; }
   }
+  // 2026-12-08 Human：站点自身的 hCaptcha 是 invisible 模式（登录页也是靠 execute() 拿 token），
+  // 所以面板这边也用 invisible + execute() 去拿 token，能拿就直接解 406，不用人点图片。
+  // 拿不到（对方风控要求交互）返回 null，由 antibotOpen 退回「人点复选框」那条老路。
+  async function antibotInvisible(sk) {
+    try {
+      if (!window.hcaptcha || !window.hcaptcha.render || !window.hcaptcha.execute) return null;
+      // 2026-12-08：每次都用全新的容器（同一个 div 复用会在里面留旧 iframe，render 直接抛异常 → 永远拿不到 token）
+      var hid = 'ecl-hc-inv-' + Date.now();
+      var hh = document.getElementById('ecl-hc-inv-legacy');
+      if (hh && hh.parentNode) hh.parentNode.removeChild(hh);
+      hh = document.createElement('div');
+      hh.id = hid;
+      hh.style.cssText = 'position:fixed;right:8px;bottom:8px;width:1px;height:1px;overflow:hidden;opacity:0.01';
+      document.body.appendChild(hh);
+      var tok = await new Promise(function (res) {
+        var done = false;
+        var timer = setTimeout(function () { if (!done) { done = true; res(null); } }, 12000);
+        try {
+          var wid = window.hcaptcha.render(hh, {
+            sitekey: sk, size: 'invisible',
+            callback: function (t) { if (!done) { done = true; clearTimeout(timer); res(String(t || '') || null); } },
+            'error-callback': function () { if (!done) { done = true; clearTimeout(timer); res(null); } }
+          });
+          window.hcaptcha.execute(wid, { async: false });
+        } catch (e) { if (!done) { done = true; clearTimeout(timer); res(null); } }
+      });
+      return tok;
+    } catch (e) { return null; }
+  }
   async function antibotOpen() {
     try {
       var ok = await hcLoad();
@@ -3868,6 +4093,16 @@ function buildPurchaseRows(input) {
         }
       } catch (e) { }
       var sk = String(state.antibotSitekey || 'e56ce40e-3cde-417e-9f5c-1bde4cf25d1e');
+      // 2026-12-08 Human：这个站点的 hCaptcha 是「被动/invisible」模式 —— 页面自己登录时
+      // 也是靠 hcaptcha.execute() 拿到 token 的，根本不用人点图片。所以先试 invisible：
+      // execute() 有 token 就直接 POST /account/antibot 解除 406；拿不到才退回下面的人点复选框。
+      var autoTok = await antibotInvisible(sk);
+      if (autoTok) {
+        var r2 = await antibotPost(autoTok);
+        var c2 = Number((r2 && (r2.code != null ? r2.code : (r2.data && r2.data.code))) || 0);
+        if (c2 === 200) return { ok: true, code: 'E_HC_AUTO', sitekey: sk };
+        log('warn', 'AUTO', '自动过验证没通过（服务端 ' + (c2 || '?') + '），退回人点复选框');
+      }
       try { host.innerHTML = ''; } catch (e) { }
       window.hcaptcha.render(host, {
         sitekey: sk, theme: 'dark', size: 'normal',
@@ -4056,7 +4291,8 @@ function buildPurchaseRows(input) {
   async function bulkTicketPlan(need, preferQ) {
     var n = Math.max(1, Number(need) || 1);
     var ladder = parseTicketQs();
-    if (preferQ) ladder = [Number(preferQ)].concat(ladder.filter(function (x) { return Number(x) !== Number(preferQ); }));
+    // 2026-12-08 用户口径：买哪档票也只认设置里填的区间；preferQ（货票档）只有在区间里出现过才置顶。
+    if (preferQ && ladder.indexOf(Number(preferQ)) >= 0) ladder = [Number(preferQ)].concat(ladder.filter(function (x) { return Number(x) !== Number(preferQ); }));
     var tried = [];
     for (var i = 0; i < ladder.length && i < 4; i++) {
       var q = Number(ladder[i]) || 3;
@@ -4068,6 +4304,131 @@ function buildPurchaseRows(input) {
       } catch (e) { tried.push('Q' + q + ' 读失败'); }
     }
     return { ok: false, code: 'E_TICKET_NO_OFFER', need: n, note: '试过的票档都没挂单：' + tried.join(' / ') };
+  }
+  // 2026-12-08 用户口径（原文：「肯定是没票的话要自动买啊，买的区间也是让用户来填，之前就是这样设计的。
+  //   然后买之前还要扫描下全球市场的价格，去最便宜的地方买。」）：bulkTicketPlan 只出计划，
+  //   真正「下单」这一环原来缺着（只写了一条日志）。这里补上执行：
+  //   全球比价（bulkTicketPlan 已按用户区间做过）→ 本国买 or 飞最便宜的国家买 → 真发 /market/buy → 回读库存验证。
+  async function ticketOffersHere() {
+    var d = await apiRead('/market/get', { method: 'POST', form: {} });
+    return (d && d.data && d.data.offers) || [];
+  }
+  // 2026-12-08 Human：「买票的范围取决于玩家设置的范围，至于优先级，我认为在玩家设置的范围内，
+  //   哪个性价比最高就先买哪个。」⇒ 区间仍由用户填（parseTicketQs 的 [5 → 4 → 3]），
+  //   但「区间内先买哪档」不再按区间顺序、也不按单价，而是按**一趟飞行的总成本**排序：
+  //     总成本 = 这张票要花的钱（折成 Gold）+ 这档票让这趟多烧的体力（折成 Gold）
+  //   Q 越高耗体力越少、票越贵；只看单价会挑到「便宜但更费体力」的档，所以必须把两边一起算。
+  function travelOptGold(plan, q) {
+    var os = (plan && plan.ok && plan.ticket && plan.ticket.options) || [];
+    for (var i = 0; i < os.length; i++) {
+      if (Number(os[i].q) === Number(q) && isFinite(Number(os[i].totalGold))) {
+        return { total: Number(os[i].totalGold), energy: Number(os[i].energyGold || 0) || 0, ticket: Number(os[i].ticketGold || 0) || 0 };
+      }
+    }
+    return null;
+  }
+  async function ticketOfferInRange(offers, ladder, valueCtx) {
+    var best = null;
+    var planRef = (valueCtx && valueCtx.travelPlan) || null;
+    for (var i = 0; i < (offers || []).length; i++) {
+      var o = offers[i]; if (!o) continue;
+      var iid = Number(o.item_id), q = Number(o.quality);
+      if (!(iid >= 14 && iid <= 18)) continue;          // 票 item = 13 + q
+      if (q !== iid - 13) continue;
+      if (ladder.indexOf(q) < 0) continue;               // 只在用户填的区间里挑
+      if (!(Number(o.supply) > 0)) continue;
+      var v = Number(o.value);
+      if (!isFinite(v) || v <= 0) continue;
+      var curId = (o.currency && typeof o.currency === 'object') ? (o.currency.id != null ? o.currency.id : null) : (o.currency_id != null ? o.currency_id : null);
+      var curName = (o.currency && typeof o.currency === 'object') ? (o.currency.name || null) : null;
+      // 票价折 Gold：汇率读不到就退化成比单价（宁可退化，也不能把「性价比」算错还硬选）
+      var priceGold = null;
+      try { var rt = curId != null ? await fxRateFor(Number(curId)) : null; if (rt != null && isFinite(Number(rt))) priceGold = v * Number(rt); } catch (e) { priceGold = null; }
+      var en = planRef ? travelOptGold(planRef, q) : null;
+      var energyGold = en ? en.energy : null;
+      var score = null;
+      if (priceGold != null && energyGold != null) score = priceGold + energyGold;
+      var cand = { offerId: String(o.id), q: q, unitLocal: v, supply: Number(o.supply), curId: curId, curName: curName,
+                   priceGold: priceGold, energyGold: energyGold, score: score };
+      var cmp = null;
+      if (score != null) cmp = (best && best.score != null) ? (score < best.score ? -1 : (score === best.score ? 0 : 1)) : -1;
+      else if (!best || best.score == null) cmp = (!best || v < best.unitLocal) ? -1 : 1;   // 都算不出性价比时退回比单价
+      else cmp = 1;                                                                          // 有一个能算的，就选能算的那个
+      if (!best || cmp < 0) best = cand;
+    }
+    return best;
+  }
+  async function courierBuyTickets(need, preferQ, ctx) {
+    var opts = ctx || {};
+    var out = { ok: false, code: 'E_TICKET_BUY_NOOP' };
+    var n = Math.max(1, Number(need) || 1);
+    var bc = breadCfg();
+    if (bc.autoBuyTicket !== true) { out.code = 'E_TICKET_BUY_OFF'; out.note = '设置里「自动买机票」没勾：这轮不动手'; return out; }
+    var ladder = parseTicketQs();
+    out.ladder = ladder;
+    var plan = await bulkTicketPlan(n, preferQ);
+    out.plan = plan;
+    if (!plan || !plan.ok) { out.code = (plan && plan.code) || 'E_TICKET_NO_OFFER'; out.note = (plan && plan.note) || ''; return out; }
+    var here = ((locInfo() || {}).countryId) || null;
+    var invMap = null;
+    try { invMap = await ticketInvCount(true); } catch (e) { invMap = null; }
+    var spare = 0;
+    if (invMap) { for (var i = 0; i < ladder.length; i++) { spare += Number(invMap[ladder[i]] || 0); } }
+    if (preferQ) spare -= 0;   // 货票档位本来就不在「能用的票」里，无需额外扣
+    var flew = false;
+    // 2026-12-08 Human 第 2 条：「可以更激进，有一张也飞，没必要一定要两张，因为我是为了训练获取更多经验，
+    //   而关键的点是训练不需要再本国，在哪都可以训练。」⇒ 手上只要还有 1 张区间内的票就敢飞过去买
+    //   （飞过去烧掉那张，到了最便宜的地方立刻补足）。
+    if (here != null && plan.countryId != null && String(plan.countryId) !== String(here) && spare >= 1) {
+      var fq = pickLegQ(invMap || {});
+      if (fq != null) {
+        try {
+          var tr = await travelTo(Number(plan.countryId), fq);
+          out.travel = tr;
+          if (tr && tr.ok) { flew = true; try { ticketInvCache = { at: 0, map: null }; } catch (e) { } }
+        } catch (e) { out.travelErr = String(e); }
+      }
+    }
+    var offers = null;
+    try { offers = await ticketOffersHere(); } catch (e) { offers = null; }
+    // 性价比要用「这趟飞行」的能耗来折金：优先用快递单的目的国（ctx.destCountry），没有就用最便宜国
+    var tripDest = Number((opts && opts.destCountry) || plan.countryId || 0) || null;
+    var planRef = null;
+    try { planRef = tripDest ? await travelPlanTo(tripDest) : null; } catch (e) { planRef = null; }
+    var pick = offers ? await ticketOfferInRange(offers, ladder, { travelPlan: planRef }) : null;
+    out.where = flew ? '到了最便宜的国家买' : (here != null && String(plan.countryId) === String(here) ? '本来就在最便宜的国家' : '在本国买（手上没有区间内的票可飞）');
+    if (!pick) {
+      out.code = 'E_TICKET_NO_LOCAL_OFFER';
+      out.note = '当前所在国的挂单里没有你区间 ' + '[' + ladder.map(function (x) { return 'Q' + x; }).join(' → ') + '] 内的机票（全球最便宜在 ' + (plan.country || '?') + '：' + fmtNum(plan.unitGold) + ' G/张）';
+      log('warn', '赚金币', '买票没成：' + out.note);
+      return out;
+    }
+    var want = Math.min(n, pick.supply);
+    var costLocal = pick.unitLocal * want;
+    try { if (pick.curId != null) await fxEnsureLocal(pick.curId, costLocal); } catch (e) { out.fxErr = String(e); }
+    var r = await p2xBuy({ type: 13 + pick.q, quality: pick.q, rate: pick.unitLocal, amount: want, offerId: pick.offerId, preBalance: null });
+    out.buy = r;
+    if (!r || !r.ok) {
+      out.code = (r && r.code) || 'E_TICKET_BUY_FAIL';
+      out.note = '下单没过（' + ((r && (r.reason || r.code)) || '') + '）：offer ' + pick.offerId + ' ×' + want + ' 张 Q' + pick.q;
+      log('warn', '赚金币', '买票没成：' + out.note);
+      return out;
+    }
+    try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
+    var after = null;
+    try { after = await ticketInvCount(true); } catch (e) { after = null; }
+    out.after = after;
+    out.ok = true;
+    out.code = 'E_TICKET_BUY_OK';
+    out.q = pick.q;
+    out.bought = want;
+    out.paidLocal = costLocal;
+    out.value = { q: pick.q, priceGold: pick.priceGold, energyGold: pick.energyGold, score: pick.score };
+    out.note = '买了 ' + want + ' 张 Q' + pick.q + ' 机票（' + out.where + '，' + fmtNum(pick.unitLocal) + (pick.curName ? ' ' + pick.curName : '') + '/张'
+      + (pick.score != null ? '；区间内性价比最高：票价折 ' + fmtNum(pick.priceGold) + ' G + 这趟耗能折 ' + fmtNum(pick.energyGold) + ' G' : '')
+      + '）；仓库现有 ' + (after ? ladder.map(function (x) { return 'Q' + x + '×' + Number(after[x] || 0); }).join(' ') : '（没读到）');
+    log('info', '赚金币', out.note);
+    return out;
   }
   // 2026-12-07 Human：快递开关打开后必须真的开始跑 —— 原来只有「算一次收益」和开机才跑，
   //   所以用户点开开关看起来毫无反应。现在：开＝立刻跑一单，之后每 goldEvery 秒再看一次；关＝停。
@@ -4082,6 +4443,14 @@ function buildPurchaseRows(input) {
     Promise.resolve().then(async function () {
       try {
         var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running;
+        // 2026-12-08 任务驱动（questDriven 默认关）：任务要「配送」时，即使快递开关没开也跑一单，
+        //   跑够次数（need 归零）自动停 —— 与「不为跑快递而跑快递」同一个口径。
+        var qc = { want: false };
+        try { qc = await questWants('courier'); } catch (e0) { qc = { want: false }; }
+        if (!wantRun && qc.want && goldModeOn() && !AUTO.running) {
+          wantRun = true;
+          AUTO.goldQuestWhy = qc.why;
+        }
         if (wantRun) { AUTO.goldIdleWhy = ''; await goldRunOnce(); }
         else {
           // 2026-12-07 Human：点了开关却「看着没反应」多半是被这三条挡住，必须写清楚
@@ -4132,6 +4501,13 @@ function buildPurchaseRows(input) {
       + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
     // 快递开关开着 + 今日没到上限 → 真做一单（接单 → 飞交货地 → 交货）
     var didOne = null;
+    var boughtTk = null;
+    // 2026-12-08 用户口径：快递要跑但区间里一张票都没有 → 真去买（全球比价 → 本国买或飞过去买）
+    var haveTk = 0;
+    try { var hm0 = await ticketInvCount(true); parseTicketQs().forEach(function (q) { haveTk += Number(hm0[q] || 0); }); } catch (e) { haveTk = 0; }
+    if (needTrips > 0 && haveTk <= 0 && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoBuyTicket === true) {
+      try { boughtTk = await courierBuyTickets(needTrips, firstTk); } catch (e) { boughtTk = { ok: false, code: 'E_TICKET_BUY_ERR', note: String((e && e.message) || e) }; }
+    }
     if ((cfg.ui && cfg.ui.autoCourier === true) && c.ok && needTrips > 0) {
       var bestC = null;
       (c.rows || []).forEach(function (r) { if (r.worth === true && (bestC == null || r.net > bestC.net)) bestC = r; });
@@ -4147,8 +4523,10 @@ function buildPurchaseRows(input) {
         log('info', '赚金币', '快递：今天已经 ' + cToday + '/' + cLimit + ' 单，本轮不接');
       }
     }
-    return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk, didOne: didOne };
+    return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk, boughtTk: boughtTk, didOne: didOne };
   }
+  // 2026-12-07：旧版赚金币渲染器。现行面板只走 renderGoldSec（见 applyView/renderGoldSec），
+  //            这里保留仅供对照历史文案，**不要再挂载到任何视图**（挂上去会出现两套渲染器）。
   function goldHtml() {
     if (!goldModeOn()) return '';
     var p = state.goldMine || null;
@@ -4375,6 +4753,37 @@ function buildPurchaseRows(input) {
     } catch (e) {
       log('warn', '工作', '上班异常：' + ((e && e.message) || e));
       return { ok: false, code: 'E_WORK_EXCEPTION', err: (e && e.message) || String(e) };
+    }
+  }
+  // 2026-12-08 Human 第 3 条：练级模式「每天自动工作一次」
+  //   用户原文：「如果账号没有工作，则自动寻找一个可以进入并且工资最高的工作，然后工作一次。
+  //             如果已有工作，则保持现有工作不变，每天工作一次。」
+  //   ⇒ 本函数只做三件事：① 服务端说今天已经上过班 → 立刻退出，不再发写请求；
+  //     ② 有工作 → 原样按 workShift 上班（不换岗、不投简历）；③ 没工作 → workOffers 取「能进 + 净工资最高」那家入职再上班。
+  async function autoWorkTick(gu) {
+    if (!(cfg.p1 && cfg.p1.autoWork === true)) return { ok: false, code: 'E_WORK_OFF', note: '「每天自动工作一次」没勾' };
+    try {
+      var st = await workStatus();
+      if (st && st.has_worked_today === true) {
+        return { ok: true, code: 'E_WORK_ALREADY_DONE', note: '今天已经上过班（下次 ' + (st.next_work_time ? new Date(Number(st.next_work_time) * 1000).toLocaleString('zh-CN') : '?') + '）', status: st };
+      }
+      var cost = Number(st && st.energy_cost != null ? st.energy_cost : 10) || 10;
+      var en = (st && st.energy != null) ? Number(st.energy) : (gu && autoBars(gu) ? autoBars(gu).energy : null);
+      if (en != null && en < cost) {
+        // 能量不够上班：先补能（面包/医疗包），补不上就等下一次心跳（不擅自跳过一整天）
+        try { await autoRefill(gu); } catch (e) { }
+        var st2 = await workStatus();
+        if (st2 && st2.energy != null && Number(st2.energy) < cost) return { ok: false, code: 'E_WORK_NO_ENERGY', note: '能量不够上班（' + st2.energy + ' < ' + cost + '）', status: st2 };
+        st = st2 || st;
+      }
+      var loc = locInfo() || {};
+      var hasJob = !!(st && st.has_job === true);
+      var r = await workShift({ countryId: loc.countryId });
+      if (r && r.code === 'E_WORK_OK') r.note = (hasJob ? '保持现有工作，上班完成' : '新入职并上班完成');
+      return r;
+    } catch (e) {
+      log('warn', '工作', '自动工作异常：' + ((e && e.message) || e));
+      return { ok: false, code: 'E_WORK_EXCEPTION', note: (e && e.message) || String(e) };
     }
   }
   // ───── 跨国旅行（2026-12-06 Human）─────
@@ -5153,6 +5562,560 @@ function buildPurchaseRows(input) {
     return await mhRecordScan(c, of, true);
   }
 
+  // ═══════════════════════ 导购（倒卖）═══════════════════════
+  // 2026-12-08 Human：导购是"他自己要的额外功能"，对外仍是「待开发」：
+  //   · 入口 = 赚金币模式里「导购」那颗按钮**连点 5 次**（2 秒窗口），进专属子页 guide；
+  //   · 进入动作**不写任何日志**（主日志只服务练级/赚金币，导购日志单独一套 keyFor('glog')）；
+  //   · 总开关一开，练级/赚金币模式自动关（两者互斥，同时在跑会互相抢体力）。
+  //   · 三条线各自独立：① 监控市场并自动买卖货 ② 倒货专用"仓库没票自动买机票"+机票品质
+  //     ③ 倒货路上吃面包（品质用户填）。两条补给线只服务导购飞行，与练级那套设置完全分开。
+  var guideTapAt = 0, guideTapN = 0;
+  var GUIDE_TAP_NEED = 5, GUIDE_TAP_WINDOW_MS = 2000;
+
+  function guideCfg() { cfg.guide = cfg.guide || {}; return cfg.guide; }
+  function guideModeOn() { return !!(cfg.guide && cfg.guide.master === true); }
+  function guideEnter() {
+    // 进来就把视图切到子页；不写日志、不改任何开关
+    cfg.ui = cfg.ui || {};
+    cfg.ui.view = 'guide';
+    try { saveCfg(); } catch (e) { }
+    try { render(); } catch (e) { }
+    try { renderGuideSec(); } catch (e) { }
+  }
+  function guideTap() {
+    // 连点计数：同一颗按钮 2 秒内点满 5 次才进；中间停手就重新算
+    var now = Date.now();
+    if (!guideTapAt || (now - guideTapAt) > GUIDE_TAP_WINDOW_MS) guideTapN = 0;
+    guideTapAt = now;
+    guideTapN += 1;
+    if (guideTapN >= GUIDE_TAP_NEED) { guideTapN = 0; guideTapAt = 0; guideEnter(); }
+  }
+  // 导购日志：独立存储键 + 只显示在导购子页（不进 state.logs，也不进 renderLog 的 12 条）
+  function glogArr() { try { var a = rawGet(keyFor('glog')); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+  function glogPush(lv, mod, msg) {
+    try {
+      var a = glogArr();
+      a.push({ t: new Date().toTimeString().slice(0, 8), lv: lv || 'info', mod: mod || 'GUIDE', msg: String(msg == null ? '' : msg) });
+      var max = Number(guideCfg().logMax) || 200;
+      if (a.length > max) a = a.slice(a.length - max);
+      rawSet(keyFor('glog'), a);
+    } catch (e) { }
+    try { renderGuideSec(); } catch (e) { }
+  }
+  function glogClear() {
+    try { rawDel(keyFor('glog')); } catch (e) { }
+    glogPush('info', 'GUIDE', '导购日志已清空（只清这一套，主日志不动）');
+  }
+  // 预算：用户手填的可用金币；0 或留空 = 这一轮一分不花
+  function guideBudget() {
+    var b = Number(guideCfg().budget);
+    return (isFinite(b) && b > 0) ? b : 0;
+  }
+  function guideSetMaster(on) {
+    var g = guideCfg();
+    g.master = !!on;
+    if (g.master) {
+      // 互斥：导购一开，赚金币模式关掉；练级循环如果在跑，先停（它跟导购抢体力/食物次数）
+      try { if (goldModeOn()) { setGoldMode(false); } } catch (e) { }
+      try { if (AUTO.running) { autoStop('E_GUIDE_MODE_ON', '导购总开关接管'); } } catch (e) { }
+      glogPush('info', 'GUIDE', '导购总开关已开：练级/赚金币模式已自动关闭');
+      if (g.monitor === true) { guideScanTick(true).catch(function () { }); }
+    } else {
+      glogPush('info', 'GUIDE', '导购总开关已关：脚本不再做任何倒卖动作');
+    }
+    try { saveCfg(); } catch (e) { }
+    try { render(); } catch (e) { }
+    try { renderGuideSec(); } catch (e) { }
+  }
+  // 导购子页的开关/输入
+  function guideCfgChange(t) {
+    var gk = t.getAttribute('data-gd');
+    var ik = t.getAttribute('data-gdi');
+    if (!gk && !ik) return false;
+    var g = guideCfg();
+    if (gk === 'master') { guideSetMaster(t.checked === true); return true; }
+    if (gk) {
+      g[gk] = (t.checked === true);
+      try { saveCfg(); } catch (e) { }
+      glogPush('info', 'GUIDE', '开关 ' + gk + ' → ' + (g[gk] ? '开' : '关'));
+      try { renderGuideSec(); } catch (e) { }
+      return true;
+    }
+    // 输入类：数字/区间
+    var v = String(t.value || '').replace(/[^0-9.]/g, '').slice(0, 6);
+    if (ik === 'ticketQMin' || ik === 'ticketQMax' || ik === 'breadQMin' || ik === 'breadQMax') {
+      var q = Number(v);
+      if (!isFinite(q) || q < 1 || q > 5) { try { renderGuideSec(); } catch (e) { } return true; }  // 越域不落盘，直接回显旧值
+      g[ik] = Math.floor(q);
+    } else if (ik === 'budget' || ik === 'minMarginPct' || ik === 'minSupply' || ik === 'scanEverySec'
+      || ik === 'buyBelowPct' || ik === 'minDays') {
+      g[ik] = Number(v);
+    }
+    try { saveCfg(); } catch (e) { }
+    glogPush('info', 'GUIDE', '设置 ' + ik + ' → ' + String(g[ik]));
+    try { renderGuideSec(); } catch (e) { }
+    return true;
+  }
+  // 纯函数：从市场历史库（mhAll('books')）里算出「同一件货，哪国便宜买、哪国贵着卖」的机会
+  //   fxOf(curId) 返回「1 本币 = ? G」；算不出汇率的国家直接跳过（不猜）
+  //   利润率 = (卖价 - 买价 - 进口税估算) / 买价；流动性 = 两边挂单量取小
+  //   排序：利润率 → 流动性 → 新鲜度；流动性低于门槛的排后面（不是丢掉，用户要"万物皆可倒"）
+  function guideSpread(books, fxOf, opts) {
+    opts = opts || {};
+    var marginPct = isFinite(Number(opts.minMarginPct)) ? Number(opts.minMarginPct) : 8;
+    var minSupply = isFinite(Number(opts.minSupply)) ? Number(opts.minSupply) : 3;
+    var now = Date.now();
+    var byKey = {};
+    (books || []).forEach(function (b) {
+      if (!b || !b.last || !isFinite(Number(b.last.min))) return;
+      var k = String(b.item) + '|' + String(b.q);
+      var c = String(b.c);
+      var fx = null;
+      try { fx = fxOf(Number(b.cur)); } catch (e) { fx = null; }
+      if (fx == null || !isFinite(Number(fx)) || Number(fx) <= 0) return;
+      var gold = Number(b.last.min) * Number(fx);
+      var sup = Number(b.last.sup || 0);
+      var at = Number(b.last.t || 0);
+      var e = byKey[k];
+      if (!e) e = byKey[k] = { item: b.item, q: b.q, name: b.name || '', mkts: [] };
+      e.mkts.push({ c: c, cur: Number(b.cur), fx: Number(fx), gold: gold, sup: sup, at: at, tax: Number(b.tax || 0) || 0, local: Number(b.last.min) });
+    });
+    var out = [];
+    Object.keys(byKey).forEach(function (k) {
+      var e = byKey[k];
+      var mk = e.mkts.slice(0).sort(function (a, b) { return a.gold - b.gold; });
+      if (mk.length < 2) return;
+      for (var i = 0; i < mk.length; i++) {
+        for (var j = 0; j < mk.length; j++) {
+          if (i === j) continue;
+          var buy = mk[i], sell = mk[j];
+          if (!(sell.gold > buy.gold)) continue;
+          // 进口税按"买入价 × 卖出国税率"估（历史库里 tax 是那次扫描看到的 import_tax.rate）
+          var taxEst = buy.gold * (sell.tax || 0);
+          var marginGold = sell.gold - buy.gold - taxEst;
+          if (marginGold <= 0) continue;
+          var pct = marginGold / buy.gold * 100;
+          var liq = Math.min(buy.sup, sell.sup);
+          out.push({
+            item: e.item, q: e.q, name: e.name,
+            buyC: Number(buy.c), sellC: Number(sell.c),
+            buyGold: buy.gold, sellGold: sell.gold, taxEst: taxEst,
+            marginGold: marginGold, marginPct: pct, liq: liq,
+            at: Math.max(buy.at, sell.at),
+            staleMin: Math.round((now - Math.max(buy.at, sell.at)) / 60000),
+            ok: (pct >= marginPct && liq >= minSupply)
+          });
+        }
+      }
+    });
+    out.sort(function (a, b) {
+      if ((b.pct >= 0 ? 1 : 0) !== (a.pct >= 0 ? 1 : 0)) return 0;
+      var ap = a.marginPct >= marginPct ? 0 : 1, bp = b.marginPct >= marginPct ? 0 : 1;
+      if (ap !== bp) return ap - bp;                  // 达标的排前面
+      if (ap === 1) {                                  // 都没达标：利润高的在前
+        if (Math.abs(b.marginPct - a.marginPct) > 0.001) return b.marginPct - a.marginPct;
+      }
+      if (a.liq !== b.liq) return b.liq - a.liq;       // 流动性差的往后
+      if (Math.abs(b.marginPct - a.marginPct) > 0.001) return b.marginPct - a.marginPct;
+      return a.staleMin - b.staleMin;                  // 数据新的在前
+    });
+    return out;
+  }
+  // ══════════════ 倒货引擎（2026-12-08 按用户六条口径重写）══════════════
+  // 改之前先读这段，别再走回"跨国套利"那条错路：
+  //   1) 用 30 天历史（books 文档的 d 段）判"这货现在便宜还是贵"，便宜才买；
+  //   2) 玩家市场是实时的：总开关开着时每 scanEverySec 扫一次所在国盘口并入库；
+  //   3) **不做**"A 国买、飞 B 国卖"：别的玩家也会飞去买，且很多货在别国根本流动不起来
+  //      ⇒ 跨国价差只在子页面里作**参考展示**（guideSpread），不作交易依据；
+  //   4) 税算全：卖出实得 = 单价×数量 − VAT − 进口税（VAT 取 /countries 的 laws.vat；
+  //      国内货 import_tax = 0，但"没有 import_tax 键"≠"税率 0"——用 taxPair 显式传 0）；
+  //   5) 买完不划算 ⇒ 进"仓库待定"（cfg.guide.stash），不硬卖，等涨价或用户裁定；
+  //   6) 日志答得出"多少钱买的、预计赚多少"，每轮结束再给一条累计总结。
+  async function guideVatOf(cid) {
+    try {
+      var cs = await xmCountries();
+      var c = (cs || []).filter(function (x) { return Number(x.id) === Number(cid); })[0];
+      var vat = c && c.laws && (c.laws.vat != null ? c.laws.vat : null);
+      vat = Number(vat);
+      return isFinite(vat) ? vat : null;
+    } catch (e) { return null; }
+  }
+  // 30 天历史统计（2026-12-08 用户口径：均价会被虚高单拉高，只作参考 —— 以中位数为基准，并算分位）
+  // 只用 books 的 d 段（每日聚合：[[dayIdx, min, max, avg, sup, n]…]），按 n 加权
+  function guideHistOf(books, cid, item, q) {
+    var key = String(cid) + '|' + String(item) + '|' + String(q);
+    var b = null;
+    for (var i = 0; i < (books || []).length; i++) {
+      var x = books[i];
+      if (!x) continue;
+      if (String(x.c) === String(cid) && String(x.item) === String(item) && String(x.q) === String(q)) { b = x; break; }
+    }
+    if (!b || !Array.isArray(b.d) || !b.d.length) return null;
+    var sw = 0, w = 0, mn = null, n = 0, days = 0, supSum = 0;
+    var dayRows = [];
+    for (var j = 0; j < b.d.length; j++) {
+      var d = b.d[j];
+      if (!d || !isFinite(Number(d[3]))) continue;
+      var cnt = Number(d[5]) || 0;
+      var wt = cnt > 0 ? cnt : 1;
+      sw += Number(d[3]) * wt; w += wt;
+      if (mn == null || Number(d[1]) < mn) mn = Number(d[1]);
+      n += cnt; days += 1;
+      supSum += Number(d[4]) || 0;
+      dayRows.push({ v: Number(d[3]), wk: wt, t: Number(d[0]) || 0, lo: Number(d[1]) });
+    }
+    if (!w || !days) return null;
+    // 加权分位（近似）：按日均价排序后按权重累加
+    dayRows.sort(function (p, p2) { return p.v - p2.v; });
+    var total = 0;
+    for (var q2 = 0; q2 < dayRows.length; q2++) total += dayRows[q2].wk;
+    function pctile(p) {
+      var target = total * p, acc = 0;
+      for (var z = 0; z < dayRows.length; z++) { acc += dayRows[z].wk; if (acc >= target) return dayRows[z].v; }
+      return dayRows[dayRows.length - 1].v;
+    }
+    var p25 = pctile(0.25), p50 = pctile(0.50), p75 = pctile(0.75);
+    return {
+      item: Number(item), q: Number(q), c: Number(cid),
+      avg: sw / w, p25: p25, p50: p50, p75: p75,
+      min: mn, samples: n, days: days, supAvg: supSum / days,
+      last: b.last || null
+    };
+  }
+  // 现读某国盘口（实时价，玩家市场每几分钟就变）
+  async function guideOffers(cid) {
+    var d = await apiRead('/market/get', { method: 'POST', form: { countryid: String(cid), limit: '500' } });
+    return ((d && d.data && d.data.offers) || []);
+  }
+  function guideSellerTax(vatPct) {
+    // 国内交易：只有 VAT；import_tax 显式 0（"键不存在"不等于"税率 0"）
+    return taxPair(vatPct == null ? null : vatPct, 0);
+  }
+  // 一笔买入值不值：基准用 30 天**中位数**（均价会被虚高单拉高，只作参考）；命中「超低价投放」直接算机会
+  function guideBuyJudge(hist, curMin, sup, vatPct, g) {
+    if (!hist || !isFinite(Number(curMin)) || Number(curMin) <= 0) return { ok: false, why: '没有历史价' };
+    var below = isFinite(Number(g.buyBelowPct)) ? Number(g.buyBelowPct) : 25;
+    var ref = hist.p50 != null && isFinite(hist.p50) ? hist.p50 : hist.avg;
+    var dropPct = (ref - Number(curMin)) / ref * 100;
+    var bargain = (hist.p25 != null && isFinite(hist.p25) && Number(curMin) <= hist.p25);
+    var tax = guideSellerTax(vatPct);
+    var target = ref;                            // 目标价＝30 天中位数（回到常态就卖）
+    var netPer = tax.ok ? sellerNet(target, 1, tax) : null;
+    if (netPer == null) return { ok: false, why: 'VAT 读不到，算不出净收益（不猜）' };
+    var expProfit = netPer - Number(curMin);
+    var minMargin = isFinite(Number(g.minMarginPct)) ? Number(g.minMarginPct) : 8;
+    var needMargin = Number(curMin) * minMargin / 100;
+    if (sup < (isFinite(Number(g.minSupply)) ? Number(g.minSupply) : 3)) return { ok: false, why: '挂单只有 ' + sup + '，流动性不够', dropPct: dropPct, bargain: bargain };
+    if (hist.days < (isFinite(Number(g.minDays)) ? Number(g.minDays) : 3)) return { ok: false, why: '历史只有 ' + hist.days + ' 天，样本不足', dropPct: dropPct, bargain: bargain };
+    if (!bargain && dropPct < below) return { ok: false, why: '比 30 天中位数只便宜 ' + (Math.round(dropPct * 10) / 10) + '%，不到 ' + below + '%', dropPct: dropPct, ref: ref, bargain: false };
+    if (expProfit < needMargin) return { ok: false, why: '预计净赚 ' + fmtNum(expProfit) + ' G，不到成本的 ' + minMargin + '%', dropPct: dropPct, expProfit: expProfit, ref: ref };
+    return { ok: true, dropPct: dropPct, bargain: bargain, ref: ref, avgRef: hist.avg, target: target, netPer: netPer, expProfit: expProfit, vatPct: vatPct };
+  }
+  // 一笔卖出值不值：现价能不能让我回本并赚到门槛（现价落在历史 p25 以下说明市场被砸价，此时不卖）
+  function guideSellJudge(hist, curMin, vatPct, buyPrice, g) {
+    var tax = guideSellerTax(vatPct);
+    if (!tax.ok) return { ok: false, why: 'VAT 读不到，算不出净收益' };
+    var minMargin = isFinite(Number(g.minMarginPct)) ? Number(g.minMarginPct) : 8;
+    var want = Number(buyPrice) * (1 + minMargin / 100);
+    if (hist && isFinite(Number(hist.p25)) && Number(curMin) <= Number(hist.p25)) {
+      return { ok: false, why: '现价 ' + fmtNum(curMin) + ' G 落在 30 天低位（p25 ' + fmtNum(hist.p25) + ' G），这时候挂出去是砸自己' };
+    }
+    // 挂单价：略低于当前最低价（玩家市场里"最便宜的那张"才有人点）；但不得低于买价
+    var under = curMin > 2 ? 0.01 : 0.001;
+    var price = Math.max(Number(curMin) - under, Number(buyPrice));
+    var netPer = sellerNet(price, 1, tax);
+    if (netPer == null) return { ok: false, why: '税率异常' };
+    if (netPer < want) {
+      return { ok: false, why: '现价 ' + fmtNum(curMin) + ' G，扣税到手 ' + fmtNum(netPer) + ' G，低于目标 ' + fmtNum(want) + ' G', price: price, netPer: netPer };
+    }
+    return { ok: true, price: price, netPer: netPer, profitPer: netPer - Number(buyPrice) };
+  }
+  // 2026-12-08 用户口径：机票买哪档**不设默认**，只在用户填的区间里挑，且区间内按性价比（票价折金 + 这趟耗能折金）
+  // 选最低 —— Q5 若不划算（票价贵/没必要）自然让位给 Q4/Q3，而不是无脑 Q5。
+  function guideTicketLadder() {
+    var g = guideCfg();
+    var a = Number(g.ticketQMin), b = Number(g.ticketQMax);
+    if (!isFinite(a) || a < 1 || a > 5) a = 5;
+    if (!isFinite(b) || b < 1 || b > 5) b = 3;
+    var out = [], step = a >= b ? -1 : 1, q = a;
+    for (var i = 0; i < 5; i++) { out.push(q); if (q === b) break; q += step; }
+    return out;
+  }
+  async function guidePickTicket(destCountryId) {
+    var ladder = guideTicketLadder();
+    var tp = null;
+    try { tp = await travelPlanTo(Number(destCountryId)); } catch (e) { tp = null; }
+    var opts = (tp && (tp.options || (tp.ticket && tp.ticket.options))) || [];
+    if (!opts.length) return { ok: false, code: 'E_TICKET_NO_PLAN', ladder: ladder, why: '拿不到这趟的机票选项（travelPlanTo 空）' };
+    var best = null;
+    for (var i = 0; i < ladder.length; i++) {
+      var q = ladder[i], row = null;
+      for (var j = 0; j < opts.length; j++) { if (Number(opts[j].q) === Number(q)) { row = opts[j]; break; } }
+      if (!row || row.totalGold == null) continue;         // 这一档没货或算不出钱，继续往下找
+      var score = Number(row.totalGold);                   // totalGold = 票价折金 + 耗能折金
+      if (best == null || score < best.score) best = { ok: true, q: q, score: score, ticketGold: Number(row.ticketGold || 0), energyGold: Number(row.energyGold || 0), ladder: ladder };
+    }
+    if (!best) return { ok: false, code: 'E_TICKET_NO_STOCK', ladder: ladder, why: '区间里这几档都没货' };
+    return best;
+  }
+  async function guideBuyTicket(destCountryId) {
+    var g = guideCfg();
+    if (g.autoBuyTicket !== true) return { ok: false, code: 'E_TICKET_BUY_OFF', why: '导购里的「自动买机票」没勾，机票不动' };
+    var pick = await guidePickTicket(destCountryId);
+    if (!pick.ok) { glogPush('warn', 'GUIDE', '买不到机票：' + (pick.why || pick.code)); return pick; }
+    var cid = Number((state.snapshot && state.snapshot.countryId) || 18);
+    var offers = await guideOffers(cid).catch(function () { return []; });
+    var off = null;
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i];
+      if (!o) continue;
+      if (Number(o.item || o.type) !== 13 + Number(pick.q)) continue;
+      if (Number(o.quality) !== Number(pick.q)) continue;
+      if (o.value == null || !o.id) continue;
+      if (off == null || Number(o.value) < Number(off.value)) off = o;
+    }
+    if (!off) { glogPush('warn', 'GUIDE', '本地市场 Q' + pick.q + ' 机票没货，先不飞'); return { ok: false, code: 'E_TICKET_NO_OFFER', pick: pick }; }
+    var res = await p2xBuy({ type: 13 + Number(pick.q), quality: Number(pick.q), rate: Number(off.value), amount: 1, offerId: String(off.id) });
+    if (res && res.ok) {
+      g.sum = g.sum || { buyN: 0, buyGold: 0, sellN: 0, sellGold: 0, profitGold: 0 };
+      glogPush('info', 'GUIDE', '买了 1 张 Q' + pick.q + ' 机票：' + fmtNum(off.value) + ' 本币（区间 [' + pick.ladder.join('→') + '] 里性价比最高；票价折 ' + fmtNum(pick.ticketGold) + ' G + 耗能折 ' + fmtNum(pick.energyGold) + ' G）');
+    } else glogPush('warn', 'GUIDE', '机票下单失败：' + String((res && (res.code || res.note)) || ''));
+    return { ok: !!(res && res.ok), code: res && res.code, pick: pick, offer: { id: off.id, value: off.value } };
+  }
+  async function guideScanTick(force) {
+    var g = guideCfg();
+    if (!guideModeOn()) return { ok: false, code: 'E_GUIDE_OFF' };
+    try {
+      var cid = Number((state.snapshot && state.snapshot.countryId) || 18);
+      var books = await mhAll('books');
+      var offers = await guideOffers(cid).catch(function () { return []; });
+      if (offers && offers.length) { try { await mhRecordScan(cid, offers, true); } catch (e) { } }
+      if (!books || !books.length) {
+        g.last = { ok: false, code: 'E_GUIDE_NO_HISTORY', at: Date.now(), rows: [] };
+        glogPush('warn', 'GUIDE', '历史库还是空的：先在赚金币模式里扫几轮市场（或等脚本自己采）');
+        return g.last;
+      }
+      var vat = await guideVatOf(cid);
+      var buyRows = [], sellRows = [];
+      var agg = mhAggregate(offers || []);
+      // ── 判买：同一国家内，现价明显低于 30 天均价 → 买
+      for (var i = 0; i < agg.length; i++) {
+        var a = agg[i];
+        var hist = guideHistOf(books, cid, a.item, a.q);
+        if (!hist) continue;
+        var jd = guideBuyJudge(hist, a.min, a.sup, vat, g);
+        if (!jd.ok) continue;
+        buyRows.push({ item: a.item, q: a.q, name: a.name, price: a.min, sup: a.sup, hist: hist, judge: jd, cid: cid });
+      }
+      buyRows.sort(function (x, y) { return y.judge.expProfit - x.judge.expProfit; });
+      // ── 判卖：仓库待定里的货，现价够本就走
+      var stash = Array.isArray(g.stash) ? g.stash : [];
+      for (var s = 0; s < stash.length; s++) {
+        var it = stash[s];
+        if (!it || it.n <= 0) continue;
+        var cur = null;
+        for (var k = 0; k < agg.length; k++) {
+          if (Number(agg[k].item) === Number(it.item) && Number(agg[k].q) === Number(it.q)) { cur = agg[k]; break; }
+        }
+        if (!cur) continue;
+        var sj = guideSellJudge(guideHistOf(books, it.cid, it.item, it.q), cur.min, await guideVatOf(it.cid), it.buyPrice, g);
+        sellRows.push({ it: it, cur: cur, judge: sj });
+      }
+      // ── 报告 + 真动作
+      if (buyRows.length) glogPush('info', 'GUIDE', '发现 ' + buyRows.length + ' 个便宜货（现价低于 30 天中位数，均价只作参考）');
+      if (buyRows.length && g.trade === true && g.monitor === true) {
+        if (buyRows[0].price * 1 > guideBudget()) glogPush('warn', 'GUIDE', '预算 ' + fmtNum(guideBudget()) + ' G 买不起最便宜的候选（' + fmtNum(buyRows[0].price) + ' G/件）');
+        else await guideBuyOnce(buyRows[0], vat, g).catch(function (e) { glogPush('err', 'GUIDE', '买入异常：' + String((e && e.message) || e)); });
+      } else if (buyRows.length) {
+        var top = buyRows[0];
+        glogPush('info', 'GUIDE', (top.judge.bargain ? '【超低价投放】' : '') + '候选：Q' + top.q + ' ' + (top.name || ('#' + top.item)) + ' 现价 ' + fmtNum(top.price) + ' G · 30 天中位数 ' + fmtNum(top.judge.ref)
+          + ' G（均价 ' + fmtNum(top.judge.avgRef) + ' 仅参考，低 ' + (Math.round(top.judge.dropPct * 10) / 10) + '%）· 目标卖价 ' + fmtNum(top.judge.target) + ' G · 每件预计净赚 ' + fmtNum(top.judge.expProfit) + ' G（已扣 ' + fmtNum(top.judge.vatPct) + '% VAT）');
+      }
+      for (var z = 0; z < sellRows.length; z++) {
+        var sr = sellRows[z];
+        if (sr.judge.ok) {
+          glogPush('info', 'GUIDE', '可卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' G · 我买在 ' + fmtNum(sr.it.buyPrice) + ' G · 扣税到手 ' + fmtNum(sr.judge.netPer) + ' G（每件赚 ' + fmtNum(sr.judge.profitPer) + ' G）');
+          if (g.trade === true) await guideSellOnce(sr).catch(function (e) { glogPush('err', 'GUIDE', '挂卖异常：' + String((e && e.message) || e)); });
+        } else {
+          glogPush('info', 'GUIDE', '先不卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' G —— ' + sr.judge.why + '；留在仓库等你定夺');
+        }
+      }
+      g.last = { ok: true, at: Date.now(), cid: cid, vatPct: vat, buy: buyRows.slice(0, 8), sell: sellRows.map(function (r) { return { item: r.it.item, q: r.it.q, cur: r.cur.min, ok: r.judge.ok, why: r.judge.why, price: r.judge.price, netPer: r.judge.netPer }; }), offersN: (offers || []).length, books: books.length, budget: guideBudget() };
+      glogPush('info', 'GUIDE', guideRoundSummary(g));
+      return g.last;
+    } catch (e) {
+      g.last = { ok: false, code: 'E_GUIDE_SCAN_FAIL', note: String((e && e.message) || e), at: Date.now(), rows: [] };
+      glogPush('err', 'GUIDE', '这一轮出错：' + String((e && e.message) || e));
+      return g.last;
+    }
+  }
+  function guideRoundSummary(g) {
+    var s = g.sum || { buyN: 0, buyGold: 0, sellN: 0, sellGold: 0, profitGold: 0 };
+    var stash = Array.isArray(g.stash) ? g.stash : [];
+    var out = '本轮结束 · 累计：买 ' + s.buyN + ' 件 / 花 ' + fmtNum(s.buyGold) + ' G · 卖 ' + s.sellN + ' 件 / 收 ' + fmtNum(s.sellGold) + ' G · 差价 ' + (s.profitGold >= 0 ? '+' : '') + fmtNum(s.profitGold) + ' G'
+      + ' · 仓库待定 ' + stash.length + ' 项';
+    // 2026-12-08 用户口径：没卖掉的要说清「多少钱买了几件 Q 几的什么货」
+    if (stash.length) {
+      var lines = [];
+      for (var i = 0; i < stash.length && i < 6; i++) {
+        var it = stash[i] || {};
+        lines.push('Q' + it.q + ' ' + (it.name || ('#' + it.item)) + ' ×' + (it.n || 0)
+          + '（买 ' + fmtNum(it.buyPrice) + ' G/件，共 ' + fmtNum(it.buyGold) + ' G）');
+      }
+      out += '｜仓库里还没卖：' + lines.join('；') + (stash.length > 6 ? '；…还有 ' + (stash.length - 6) + ' 项' : '');
+    }
+    return out;
+  }
+  function guideSumAdd(g, patch) {
+    g.sum = g.sum || { buyN: 0, buyGold: 0, sellN: 0, sellGold: 0, profitGold: 0 };
+    ['buyN', 'buyGold', 'sellN', 'sellGold', 'profitGold'].forEach(function (k) {
+      if (patch[k] != null && isFinite(Number(patch[k]))) g.sum[k] = Number(g.sum[k] || 0) + Number(patch[k]);
+    });
+  }
+  async function guideBuyOnce(row, vatPct, g) {
+    var budget = guideBudget();
+    var maxN = Math.floor(budget / row.price);
+    if (maxN < 1) { glogPush('warn', 'GUIDE', '预算不足：' + fmtNum(budget) + ' G 买不起 ' + fmtNum(row.price) + ' G/件'); return { ok: false, code: 'E_GUIDE_BUDGET_SMALL' }; }
+    var n = Math.min(maxN, Math.max(1, Math.min(row.sup, 10)));
+    // 买单要带 offerid（不带服务端回 400 BAD_BODY）；从这轮盘口里认那张最便宜的
+    var off = null;
+    try {
+      var ofs = await guideOffers(row.cid);
+      for (var i = 0; i < ofs.length; i++) {
+        var o = ofs[i];
+        if (Number(o.item_id) === row.item && Number(o.quality) === row.q && Number(o.value) <= row.price + 1e-9 && String(o.seller && o.seller.id) !== String(state.accId)) { off = o; break; }
+      }
+    } catch (e) { }
+    if (!off) { glogPush('warn', 'GUIDE', '盘口变了：那张 ' + fmtNum(row.price) + ' G 的单没了，这轮不买'); return { ok: false, code: 'E_GUIDE_OFFER_GONE' }; }
+    glogPush('info', 'GUIDE', '买入：Q' + row.q + ' ' + (row.name || ('#' + row.item)) + ' × ' + n + ' @ ' + fmtNum(row.price) + ' G（共 ' + fmtNum(row.price * n) + ' G；目标卖价 ' + fmtNum(row.judge.target) + ' G，每件预计净赚 ' + fmtNum(row.judge.expProfit) + ' G）');
+    var r = await p2xBuy({ type: row.item, quality: row.q, rate: Number(off.value), amount: n, offerId: String(off.id), preBalance: null });
+    if (r && r.ok) {
+      guideSumAdd(g, { buyN: n, buyGold: row.price * n });
+      g.stash = Array.isArray(g.stash) ? g.stash : [];
+      g.stash.push({ item: row.item, q: row.q, cid: row.cid, n: n, buyPrice: row.price, buyGold: row.price * n, at: Date.now() });
+      glogPush('ok', 'GUIDE', '买到了：Q' + row.q + ' × ' + n + '，成本 ' + fmtNum(row.price * n) + ' G');
+    } else {
+      glogPush('warn', 'GUIDE', '买入没成：' + ((r && (r.code || r.reason)) || '未知原因'));
+    }
+    try { saveCfg(); } catch (e) { }
+    try { renderGuideSec(); } catch (e) { }
+    return r;
+  }
+  async function guideSellOnce(sr) {
+    var g = guideCfg();
+    var it = sr.it;
+    glogPush('info', 'GUIDE', '挂卖：Q' + it.q + ' × ' + it.n + ' @ ' + fmtNum(sr.judge.price) + ' G（扣税到手 ' + fmtNum(sr.judge.netPer) + ' G/件）');
+    var r = await p2xCreate({ type: it.item, quality: it.q, rate: sr.judge.price, amount: it.n });
+    if (r && r.ok) {
+      glogPush('ok', 'GUIDE', '卖单已挂：Q' + it.q + ' × ' + it.n + ' @ ' + fmtNum(sr.judge.price) + ' G');
+      // 挂出去就算"已处置"，从待定里移出（真正成交由玩家点单，账在成交时进余额）
+      var stash = Array.isArray(g.stash) ? g.stash : [];
+      g.stash = stash.filter(function (x) { return !(x.item === it.item && x.q === it.q && x.at === it.at); });
+      guideSumAdd(g, { sellN: it.n, sellGold: sr.judge.price * it.n, profitGold: (Number(sr.judge.price) - it.buyPrice) * it.n });
+      try { saveCfg(); } catch (e) { }
+    } else {
+      glogPush('warn', 'GUIDE', '挂卖没成：' + ((r && (r.code || r.reason)) || '未知原因'));
+    }
+    try { renderGuideSec(); } catch (e) { }
+    return r;
+  }
+  function guideRowText(r) {
+    return 'Q' + r.q + ' ' + (r.name || ('#' + r.item)) + ' · 买 国' + r.buyC + ' ' + fmtNum(r.buyGold) + ' G → 卖 国' + r.sellC + ' ' + fmtNum(r.sellGold) + ' G'
+      + ' · 毛利 ' + fmtNum(r.marginGold) + ' G (' + (r.marginPct >= 0 ? '+' : '') + (Math.round(r.marginPct * 10) / 10) + '%)'
+      + (r.taxEst ? ' · 税≈' + fmtNum(r.taxEst) : '') + ' · 挂单 ' + r.liq
+      + (r.ok ? ' · 可做' : ' · 不够门槛') + ' · ' + (r.staleMin <= 0 ? '刚采' : r.staleMin + ' 分钟前');
+  }
+  function renderGuideSec() {
+    try {
+      var box = el.root && el.root.querySelector('.ecl-goldsec');
+      if (!box) return;
+      if (getView() !== 'guide') { if (box.getAttribute('data-gview') === '1') { box.innerHTML = ''; box.removeAttribute('data-gview'); } return; }
+      box.setAttribute('data-gview', '1');
+      var g = guideCfg();
+      function sw(on, key, tip) {
+        return '<label class="ecl-sw" title="' + esc(tip || '') + '"><input type="checkbox" data-gd="' + key + '"' + (on ? ' checked' : '') + '><span></span></label>';
+      }
+      function num(key, val, w, tip) {
+        return '<input type="text" data-gdi="' + key + '" value="' + esc(String(val == null ? '' : val)) + '" style="width:' + w + 'em;text-align:center;background:#0d1013;color:#e3b341;border:1px solid #46505c;border-radius:6px;padding:2px 3px;font-size:12px" title="' + esc(tip || '') + '">';
+      }
+      var rows = [];
+      rows.push('<div class="ecl-row"><button data-act="guideScan" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">算一次机会</button>'
+        + '<span class="v ecl-sub" style="margin-left:auto">预算 ' + num('budget', g.budget, 3.2, '这一轮最多花多少金币；0/留空＝一分不花') + ' G</span></div>');
+      // ① 监控市场并自动买卖货
+      rows.push('<div class="ecl-row"><span class="v">监控市场并自动买卖货</span><span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">'
+        + '<span class="ecl-sub">算</span>' + sw(g.monitor === true, 'monitor', '开＝定时重算机会；关＝只手动算')
+        + '<span class="ecl-sub">买卖</span>' + sw(g.trade === true, 'trade', '开＝真下单（还要求 tradeVerified 已验证 + 预算够）')
+        + '</span></div>');
+      rows.push('<div class="ecl-row"><span class="v ecl-sub">利润率≥' + num('minMarginPct', g.minMarginPct, 2.2, '扣完税之后的最低利润率（%）')
+        + '% · 挂单≥' + num('minSupply', g.minSupply, 2.2, '挂单量门槛（流动性；不够就排后面）')
+        + ' · 低于中位数' + num('buyBelowPct', g.buyBelowPct, 2.8, '现价比 30 天中位数低多少 % 才算便宜（均价会被虚高单拉高，只作参考）')
+        + '% 才买 · 历史≥' + num('minDays', g.minDays, 2.0, '历史至少攒够几天才敢判')
+        + ' 天 · 每' + num('scanEverySec', g.scanEverySec, 3.2, '多久扫一次所在国盘口（秒）；0=只手动扫') + '秒扫</span></div>');
+      // ② 倒货专用：仓库没票自动买
+      rows.push('<div class="ecl-row"><span class="v">仓库没机票自动买</span><span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">'
+        + sw(g.autoBuyTicket === true, 'autoBuyTicket', '只服务倒货飞行；练级那套机票开关在设置里，互不影响')
+        + '<span class="ecl-sub">Q</span>' + num('ticketQMin', g.ticketQMin, 2.0, '优先档 1-5') + '<span class="ecl-sub">→</span>' + num('ticketQMax', g.ticketQMax, 2.0, '最低可接受档 1-5')
+        + '</span></div>');
+      // ③ 倒货路上吃面包
+      rows.push('<div class="ecl-row"><span class="v">倒货路上吃面包</span><span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">'
+        + sw(g.eatBread === true, 'eatBread', '只服务倒货；Q1 只捐训练不食用')
+        + '<span class="ecl-sub">Q</span>' + num('breadQMin', g.breadQMin, 2.0, '优先档 1-5') + '<span class="ecl-sub">→</span>' + num('breadQMax', g.breadQMax, 2.0, '最低可接受档 1-5')
+        + '</span></div>');
+      // 总开关（放最后一行，避免误开）
+      rows.push('<div class="ecl-row"><span class="v" style="color:' + (g.master ? '#8ab4f8' : '#ffcf3d') + '">导购总开关</span>'
+        + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px"><span class="ecl-sub">开了就关练级/赚金币</span>'
+        + sw(g.master === true, 'master', '导购与练级/赚金币互斥') + '</span></div>');
+      // 本轮结果（只在「所在国市场」里低买高卖；2026-12-08 用户口径：不做跨国套利）
+      var last = g.last;
+      if (!last) rows.push('<div class="ecl-row"><span class="v ecl-sub">还没算过。点上面「算一次机会」——它读所在国实时盘口 + 本地 30 天历史价，自己判便宜还是贵。</span></div>');
+      else if (last.ok !== true) rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('算不出：' + (last.code || '') + ' ' + (last.note || '')) + '</span></div>');
+      else {
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('国 ' + (last.cid == null ? '?' : last.cid) + ' · 盘口 ' + (last.offersN || 0) + ' 条 · 历史 ' + (last.books || 0) + ' 条 · VAT ' + (last.vatPct == null ? '读不到' : (fmtNum(last.vatPct) + '%')) + ' · ' + (last.at ? new Date(last.at).toTimeString().slice(0, 8) : '')) + '</span></div>');
+        (last.buy || []).slice(0, 4).forEach(function (r) {
+          rows.push('<div class="ecl-row"><span class="v ecl-sub" style="color:#8ab4f8">' + esc((r.judge.bargain ? '【超低价】' : '便宜：') + 'Q' + r.q + ' ' + (r.name || ('#' + r.item)) + ' 现价 ' + fmtNum(r.price) + ' G · 中位数 ' + fmtNum(r.judge.ref) + ' G（均价 ' + fmtNum(r.hist.avg) + ' 仅参考，低 ' + (Math.round(r.judge.dropPct * 10) / 10) + '%）· 目标 ' + fmtNum(r.judge.target) + ' G · 每件预计净赚 ' + fmtNum(r.judge.expProfit) + ' G') + '</span></div>');
+        });
+        if (!(last.buy || []).length) rows.push('<div class="ecl-row"><span class="v ecl-sub">现在没有便宜到值得买的货（要低于 30 天中位数 ' + esc(String(g.buyBelowPct || 25)) + '%，或跌破历史低位 p25）</span></div>');
+        (last.sell || []).slice(0, 3).forEach(function (r) {
+          rows.push('<div class="ecl-row"><span class="v ecl-sub" style="' + (r.ok ? 'color:#8ab4f8' : '') + '">' + esc('待卖：Q' + r.q + ' 现价 ' + fmtNum(r.cur) + ' G · ' + (r.ok ? ('挂 ' + fmtNum(r.price) + ' G，到手 ' + fmtNum(r.netPer) + ' G') : r.why)) + '</span></div>');
+        });
+      }
+      // 仓库待定 + 累计账（用户要的「多少钱买的、预计赚多少、合计赚了多少」）
+      var stash = Array.isArray(g.stash) ? g.stash : [];
+      if (stash.length) {
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">仓库待定 ' + stash.length + ' 项（不划算就不卖，等涨价或你定夺）</span></div>');
+        stash.slice(-4).forEach(function (x) {
+          rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('Q' + x.q + ' ' + (x.name || ('#' + x.item)) + ' × ' + x.n + ' · 买在 ' + fmtNum(x.buyPrice) + ' G/件（共 ' + fmtNum(x.buyGold) + ' G）') + '</span></div>');
+        });
+      }
+      var sum = g.sum;
+      if (sum) {
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('累计：买 ' + (sum.buyN || 0) + ' 件 / ' + fmtNum(sum.buyGold || 0) + ' G · 卖 ' + (sum.sellN || 0) + ' 件 / ' + fmtNum(sum.sellGold || 0) + ' G · 差价 ' + ((sum.profitGold || 0) >= 0 ? '+' : '') + fmtNum(sum.profitGold || 0) + ' G') + '</span></div>');
+      }
+      // 独立日志（只在这里显示）
+      var logs = glogArr();
+      rows.push('<div class="ecl-row"><button data-act="guideLogPage" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">' + (g.logOpen === true ? '收起日志' : '导购日志') + '</button>'
+        + '<button data-act="guideLogClear" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">清空</button>'
+        + '<span class="v ecl-sub" style="margin-left:auto">' + logs.length + ' 条（只服务导购）</span></div>');
+      if (g.logOpen === true) {
+        var tail = logs.slice(-30).reverse();
+        rows.push('<div class="ecl-row" style="display:block"><div style="max-height:9em;overflow:auto;font-size:11.5px;line-height:1.5;color:#8b96a3">'
+          + (tail.length ? tail.map(function (l) { return '<div><span>' + esc(l.t) + '</span> <em>' + esc(l.mod) + '</em> ' + esc(l.msg) + '</div>'; }).join('') : '（暂无）')
+          + '</div></div>');
+      }
+      box.innerHTML = rows.join('');
+    } catch (e) { }
+  }
+  // 定时器：只有 master+monitor 都开才转
+  function guideTick() {
+    try {
+      var g = guideCfg();
+      if (!guideModeOn() || g.monitor !== true) return;
+      var every = Number(g.scanEverySec);
+      if (!isFinite(every) || every < 0) every = 600;
+      if (every > 0) setTimeout(function () { guideScanTick(false).catch(function () { }); guideTick(); }, every * 1000);
+    } catch (e) { }
+  }
+
   // 2026-12-06 用户口径：不是「贵也照买」，而是拿「一个 Qx 的钱能买几个 Q1」来算值不值；
   // 再跟历史价（脚本每次扫市场都记一笔，存在本地，保留 30 天）比，判断现在贵还是便宜。
   // 服务端没有公开的历史价接口（/market/stock、/market/history 都 404），所以历史由脚本自己攒。
@@ -5670,14 +6633,202 @@ function buildPurchaseRows(input) {
         : '等级 ' + lv + ' > ' + WAR_NEWBIE_MAX_LEVEL + '：真实战场要飞过去（机票 + 耗能都要算进成本）'
     };
   }
+  // 2026-12-08 真机实测（64919 在 Kraków 沙漠战场打 DEFEND，200 / damage 403 / 体力 660→640）：
+  //  ① round_id 必须是该场的 **currentRoundId**（238103），传 war id（26456）一律 400 Bad Request；
+  //  ② side 只认大写 **'ATTACK' / 'DEFEND'**（站点自己的调用是同形常量），小写 attacker/defender 也 400；
+  //  ③ weapon_id 可选（带武器时传道具 item_id），不带就是赤手。
+  // 旧实现两处都错，所以「战役没真机跑通」的第一层原因是读白名单，第二层就是这里的参数。
+  function warSideNorm(side) {
+    var s = String(side == null ? '' : side).trim();
+    if (!s) return null;
+    if (/^(a|att|attack)/i.test(s)) return 'ATTACK';
+    if (/^(d|def|defend|defence|defense)/i.test(s)) return 'DEFEND';
+    return null;
+  }
+  // 2026-12-08 真机实测的武器系数（数据来自 /account/inventory 每件道具自带的 damage_multiplier 字段）：
+  //   赤手（不带 weapon_id）：20 体力/拳 → damage 403（Kraków 沙漠、Lv20、Poland 防守）
+  //   地面武器 Weapon：Q1 = 2.5 / Q3 = 3.7 / Q4 = 4.9 / Q5 = 6.1（×基础伤害）
+  //   空中武器 Aircraft：Q3 = 4.7 / Q5 = 6.3
+  //   实测一拳：Q5 地面武器 → damage 2213、Q5 空中武器 → damage 2520（同一场、desert 20 体力）
+  // 注意：游戏文本描述有时和数值字段不一致（Aircraft Q5 的 desc 写 "x7.3"，但 damage_multiplier 是 6.3），
+  // 脚本**只认 damage_multiplier 数值**，不解析描述文字。每打一拳消耗 1 件该道具（响应里的 ammo 会减 1）。
+  var WAR_WEAPON_DM = { weapon: { 1: 2.5, 3: 3.7, 4: 4.9, 5: 6.1 }, air: { 1: 2.0, 3: 4.7, 5: 6.3 } };
+  // 读仓库里的武器（不进背包界面、不发写请求）：/account/inventory 里 weapons = 地面武器、airweapons = 空中武器
+  async function warWeapons() {
+    try {
+      var r = await apiRead('/account/inventory', { method: 'GET' });
+      var d = (r && r.data) || {};
+      var uniq = [];
+      var seen = {};
+      var push = function (arr, kindHint) {
+        (arr || []).forEach(function (x) {
+          if (!x) return;
+          var id = x.item_id != null ? Number(x.item_id) : null;
+          if (id == null) return;
+          // 真机实测：/account/inventory 把地面武器和空中武器**都**放在 weapons 数组里，
+          // 只能靠 type 字段区分（type='weapons' 地面 / type='airweapons' 空中），数组名叫 weapons 不代表只有地面武器
+          var kind = (x.type === 'airweapons') ? 'air' : ((x.type === 'weapons') ? 'weapon' : (kindHint || 'weapon'));
+          if (seen[kind + ':' + id]) return;
+          seen[kind + ':' + id] = true;
+          var n = Number(x.amount != null ? x.amount : x.permanent_amount || 0);
+          if (!(n > 0)) return;
+          uniq.push({
+            itemId: id, kind: kind, q: Number(x.quality) || 0,
+            dm: x.damage_multiplier == null ? (WAR_WEAPON_DM[kind] && WAR_WEAPON_DM[kind][Number(x.quality)]) || 0 : Number(x.damage_multiplier),
+            n: n, name: x.name || '', desc: x.description || ''
+          });
+        });
+      };
+      push(d.weapons, 'weapon');
+      push(d.airweapons, 'air');
+      uniq.sort(function (a, b) { return (b.dm - a.dm) || (b.q - a.q) || (b.n - a.n); });
+      return { ok: true, list: uniq };
+    } catch (e) { return { ok: false, code: 'E_WAR_WEAPONS', err: (e && e.message) || String(e) }; }
+  }
+  // 按偏好挑一件：pref = 'best'（默认，按系数最高）/ 'weapon'（只用地面）/ 'air'（只用空中）/ 数字 itemId（指定）
+  async function warPickWeapon(opt) {
+    var o = opt || {};
+    var pref = o.pref != null ? o.pref : ((cfg.p1 && cfg.p1.warWeaponPref) || 'best');
+    var minQ = Number(o.minQ != null ? o.minQ : ((cfg.p1 && cfg.p1.warWeaponMinQ) || 1)) || 1;
+    var ws = await warWeapons();
+    if (!ws.ok) return ws;
+    var list = (ws.list || []).filter(function (x) { return x.q >= minQ; });
+    if (typeof pref === 'number' || /^\d+$/.test(String(pref))) {
+      var want = Number(pref);
+      for (var i = 0; i < list.length; i++) if (list[i].itemId === want) return { ok: true, pick: list[i], list: ws.list };
+      return { ok: false, code: 'E_WAR_WEAPON_NOT_OWNED', want: want, list: ws.list };
+    }
+    if (pref === 'weapon' || pref === 'air') list = list.filter(function (x) { return x.kind === pref; });
+    if (!list.length) return { ok: false, code: 'E_WAR_NO_WEAPON', pref: pref, minQ: minQ, list: ws.list };
+    return { ok: true, pick: list[0], list: ws.list };
+  }
+  // 2026-12-08 用户口径（原话要点）：战役「只为了练级、做任务，而不是为了打架而打架」，
+  //   所以脚本里**没有**「一直打」的自动战役循环；打一拳之前先用本函数问一句「这一拳服务哪个任务」。
+  //   任务来源 = /account/getquestsprogress（只读，POST 空体）：每条形如 {id, description, progress, target}。
+  //   真机样本：id 3「攻击10次 (8)」(8/10)、id 16「使用空中武器」(1/1 待领)、id 2「消耗100能量」…
+  async function warQuestPlan() {
+    var list = [];
+    try { list = await apiQuests(); } catch (e) { return { ok: false, code: 'E_WAR_QUEST_READ', err: (e && e.message) || String(e) }; }
+    var warRe = /攻击|战斗|战役|武器|伤害/;
+    var airRe = /空中武器|飞机|空军/;
+    var rows = [], need = 0, claimable = [], pref = 'best';
+    (list || []).forEach(function (q) {
+      if (!q) return;
+      var desc = String(q.description || '');
+      var target = Number(q.target) || 0;
+      var p = Number(q.progress) || 0;
+      var done = target > 0 && p >= target;
+      if (done && q.id != null && q.claimed !== true) claimable.push({ id: q.id, desc: desc, exp: q.exp, gold: q.gold });
+      if (!warRe.test(desc)) return;
+      rows.push({ id: q.id, desc: desc, progress: p, target: target, done: done, exp: q.exp, gold: q.gold });
+      if (done) return;
+      var rem = target > 0 ? Math.max(0, target - p) : 0;
+      // 只有「贡献缺口的那条任务」才决定武器偏好：要求空中武器就上空中武器，否则按系数挑
+      if (rem > need) { need = rem; pref = airRe.test(desc) ? 'air' : 'best'; }
+    });
+    return {
+      ok: true, needPunches: need, weaponPref: pref, quests: rows, claimable: claimable,
+      note: need > 0
+        ? ('有任务需要出手：还差 ' + need + ' 次' + (pref === 'air' ? '（其中要求空中武器）' : ''))
+        : '没有任务要求出手（脚本目标是练级/做任务，不为了打架而打架）'
+    };
+  }
+  // 2026-12-08：把「任务」变成所有自动化的触发条件（用户口径：脚本只为练级/做任务）。
+  //   分类按描述文字，顺序即优先级（先匹配到的算数）：战役 / 配送 / 训练 / 恢复能量 / 消耗能量。
+  //   真机样本：id 3 攻击10次、id 16 使用空中武器、id 17 完成一次配送、id 18 完成3次配送、
+  //             id 1 训练、id 2 消耗100能量、id 9 消耗500能量、id 14 恢复100能量。
+  var QUEST_KINDS = [
+    { key: 'war', re: /攻击|战斗|战役|武器|伤害/, label: '战役' },
+    { key: 'courier', re: /配送|快递/, label: '快递' },
+    { key: 'train', re: /训练/, label: '训练' },
+    { key: 'recover', re: /恢复[^)]*能量|恢复能量/, label: '恢复能量' },
+    { key: 'energy', re: /消耗[^)]*能量|消耗能量/, label: '消耗能量' }
+  ];
+  function questKindOf(desc) {
+    var s = String(desc || '');
+    for (var i = 0; i < QUEST_KINDS.length; i++) if (QUEST_KINDS[i].re.test(s)) return QUEST_KINDS[i].key;
+    return null;
+  }
+  // 通用任务盘点：每种能力还差多少（need = 缺口最大值），以及可领奖励
+  async function questGoal() {
+    var list = [];
+    try { list = await apiQuests(); } catch (e) { return { ok: false, code: 'E_QUEST_READ', err: (e && e.message) || String(e) }; }
+    var kinds = {}, rows = [], claimable = [];
+    QUEST_KINDS.forEach(function (k) { kinds[k.key] = { label: k.label, need: 0, quests: [] }; });
+    (list || []).forEach(function (q) {
+      if (!q) return;
+      var desc = String(q.description || '');
+      var target = Number(q.target) || 0;
+      var p = Number(q.progress) || 0;
+      var done = target > 0 && p >= target;
+      if (done && q.id != null && q.claimed !== true) claimable.push({ id: q.id, desc: desc, exp: q.exp, gold: q.gold });
+      var kind = questKindOf(desc);
+      if (!kind) return;
+      var row = { id: q.id, desc: desc, kind: kind, progress: p, target: target, done: done };
+      rows.push(row);
+      if (done) return;
+      var rem = target > 0 ? Math.max(0, target - p) : 0;
+      if (rem > kinds[kind].need) kinds[kind].need = rem;
+      kinds[kind].quests.push(row);
+    });
+    return { ok: true, kinds: kinds, quests: rows, claimable: claimable };
+  }
+  // 这一项能力现在是否被任务需要（questDriven 关着时一律 false，保持「默认全关」）
+  async function questWants(kind, opt) {
+    if (!(cfg.p1 && cfg.p1.questDriven === true)) return { ok: true, want: false, why: 'questDriven 未开启' };
+    var g = await questGoal();
+    if (!g.ok) return { ok: false, code: g.code, want: false };
+    var k = g.kinds[kind] || { need: 0, quests: [] };
+    var want = k.need > 0;
+    return {
+      ok: true, want: want, need: k.need, kinds: g.kinds,
+      why: want ? ('任务需要：' + (k.quests.map(function (q) { return q.desc; }).join(' / '))) : '任务不需要（这一项已做完）'
+    };
+  }
   async function warFight(roundId, side, weaponId) {
     if (!roundId) return { ok: false, code: 'E_WAR_NO_ROUND' };
     if (cfg.p1 && cfg.p1.liveWrites !== true) return { ok: false, code: 'E_WAR_DRYRUN' };
+    var sd = warSideNorm(side);
+    if (!sd) return { ok: false, code: 'E_WAR_SIDE_UNKNOWN', hint: 'side 只能是 ATTACK / DEFEND' };
+    // 没指定武器且开关打开时，自动挑仓库里系数最高的一件（warUseWeapon 默认 false，用户勾了才动）
+    var wpick = null, plan = null;
+    try { plan = await warQuestPlan(); } catch (e) { plan = null; }
+    if (weaponId == null && cfg.p1 && cfg.p1.warUseWeapon === true) {
+      var wsel = await warPickWeapon({ pref: (plan && plan.ok) ? plan.weaponPref : undefined });
+      if (!wsel.ok) return { ok: false, code: wsel.code, hint: wsel.err || ('仓库里没有可用的武器（pref=' + (wsel.pref || '') + '）'), weapons: wsel.list };
+      weaponId = wsel.pick.itemId;
+      wpick = wsel.pick;
+    }
     try { await ensureActivity(); } catch (e) { }
-    var form = { round_id: String(roundId), side: String(side || 'attacker') };
+    // 传进来的是 war id 就换成 currentRoundId（避免 400）
+    var curId = String(roundId);
+    try {
+      var sm = await warSummary();
+      var rows = (sm && sm.ok && Array.isArray(sm.data)) ? sm.data : [];
+      for (var wi = 0; wi < rows.length; wi++) {
+        if (String(rows[wi] && rows[wi].id) === curId || String(rows[wi] && rows[wi].currentRoundId) === curId) {
+          if (rows[wi].currentRoundId) curId = String(rows[wi].currentRoundId);
+          break;
+        }
+      }
+    } catch (e) { }
+    var form = { round_id: curId, side: sd };
     if (weaponId != null) form.weapon_id = String(weaponId);
     var r = await apiWrite('/war/fight', { method: 'POST', form: form });
-    return { ok: !!(r && r.code === 200), code: (r && r.code === 200) ? 'E_WAR_FIGHT_OK' : 'E_WAR_FIGHT_FAIL', resp: r };
+    var d = (r && r.data) || {};
+    var ok = !!(r && r.code === 200);
+    return {
+      ok: ok, code: ok ? 'E_WAR_FIGHT_OK' : 'E_WAR_FIGHT_FAIL',
+      roundId: curId, side: sd,
+      damage: d.damage == null ? null : d.damage, crit: d.is_critical === true,
+      energy: d.energy == null ? null : d.energy,
+      attackerScore: d.attackerScore == null ? null : d.attackerScore,
+      defenderScore: d.defenderScore == null ? null : d.defenderScore,
+      weaponId: d.weaponId == null ? (weaponId == null ? null : Number(weaponId)) : d.weaponId, weapon: wpick,
+      goal: plan,
+      ammo: d.ammo == null ? null : d.ammo, dropChance: (d.drop && d.drop.chance) == null ? null : d.drop.chance,
+      resp: r
+    };
   }
   async function warNew(regionId) {
     if (!regionId) return { ok: false, code: 'E_WAR_NO_REGION' };
@@ -5865,6 +7016,10 @@ function buildPurchaseRows(input) {
     if (capNum === 0) log('info', 'SUPPLY', '采购预算填 0：这一轮不用金币，只用账上已有的当地币');
     var wasLive = !!(cfg.p2x && cfg.p2x.live);
     if (cfg.p2x) cfg.p2x.live = true; // 本函数只在「人按了买了」或自动补给路径被调用
+    // 2026-12-07：这一段必须 try/finally 兜住 —— 循环里有同步抛点（state.p2Offers 结构异常 / log 抛 / 取值抛），
+    //            原来只在正常路径恢复，异常会把 p2x.live 留在 true 直到页面重载。
+    //            同战役买武器那段的写法（L4669–L4679 `try { … } finally { cfg.p2x.live = wasLive; }`）。
+    try {
     var bought = [], spent = 0, spentByCur = {};
     for (var i = 0; i < needs.length; i++) {
       var it = needs[i];
@@ -5919,7 +7074,7 @@ function buildPurchaseRows(input) {
         if (r && r.code === 'PAUSED_406') break;
       }
     }
-    if (cfg.p2x) cfg.p2x.live = wasLive;
+    } finally { if (cfg.p2x) cfg.p2x.live = wasLive; }
     var okN = bought.filter(function (b) { return b.done; }).length;
     var spentTxt = Object.keys(spentByCur).map(function (k) {
       return (k === '17' ? 'PLN' : (k === '1' ? 'Gold' : '币种' + k)) + ' ' + fmtNum(spentByCur[k]);
@@ -6125,14 +7280,23 @@ function buildPurchaseRows(input) {
         try { renderBreadSafe(); } catch (e1) { }
         return { ok: false, code: 'E_UPDATE_SAME' };
       }
+      // 2026-12-07：远端最高版本比本地还旧时绝不降级。
+      // 背景：raw/jsDelivr/CDN 滞后时四源取到的最高值可能是旧版，点一次更新就把 0.6.20 顶替成 0.6.13
+      //      （真机已发生，见 HANDOFF P0-3：ecl:v1:patch 里躺着 v=0.6.13 的整份源码）。
+      if (cmpVer(latest, VERSION) < 0) {
+        state.updBusy = null;
+        state.updDone = '远端最高 v' + latest + ' 比本地 v' + VERSION + ' 还旧（镜像滞后），已拒绝降级';
+        try { renderBreadSafe(); } catch (e1c) { }
+        return { ok: false, code: 'E_UPDATE_OLDER_REMOTE', latest: latest };
+      }
       if (!info.url) {
         state.updBusy = null; state.updDone = '清单里没有下载地址，没法更新';
         try { renderBreadSafe(); } catch (e1b) { }
         return { ok: false, code: 'E_UPDATE_NO_URL' };
       }
-      var r = await rawFetch(String(info.url), { method: 'GET', credentials: 'omit', cache: 'no-store' });
       // 2026-12-06：源码若带 BOM，==UserScript== 头就在第 1 行前面，头校验会失败
-      // 同上的 Response 教训：这里也必须 await r.text()
+      // 2026-12-07：这里原来先用 rawFetch 抓一次、再用 httpGetText 抓同一个 URL（r 从未被使用），
+      //            同一份源码下两遍；已删前者，只走 httpGetText 这一条。
       var txt = ((await httpGetText(String(info.url)))) .replace(/^\uFEFF/, '');
       if (!txt || txt.length < 20000) throw new Error('下载到的内容太小（' + txt.length + ' 字节），不像完整脚本');
       if (!/==UserScript==/.test(txt)) throw new Error('下载到的不是用户脚本（没有 UserScript 头）');
@@ -6245,6 +7409,16 @@ function buildPurchaseRows(input) {
         // 2026-12-07 Human：这个开关存在 cfg.ui.questActions，通用 bool 分支读 bc[r.k] ⇒ 永远渲染成没勾，点了也「勾不上去」
         var qaOnNow = !!(cfg.ui && cfg.ui.questActions === true);
         ctrl = '<input type="checkbox" data-bread="questActions"' + (qaOnNow ? ' checked' : '') + '>';
+      } else if (r.t === 'bool' && r.k === 'autoResume') {
+        // 2026-12-08：这个开关存在 cfg.p1.autoResume（autoResumeMaybe L6970 读的也是它），
+        // 通用 bool 分支读 bc.autoResume ⇒ 永远按 DEFAULTS 的 true 渲染，点「关」看起来又被打开
+        ctrl = '<input type="checkbox" data-bread="autoResume"' + ((cfg.p1 && cfg.p1.autoResume !== false) ? ' checked' : '') + '>';
+      } else if (r.t === 'bool' && r.k === 'autoWork') {
+        // 2026-12-08 Human 第 3 条：存在 cfg.p1.autoWork（不在 bread 段），必须单独渲染，否则永远显示未勾
+        ctrl = '<input type="checkbox" data-bread="autoWork"' + ((cfg.p1 && cfg.p1.autoWork === true) ? ' checked' : '') + '>';
+      } else if (r.k === 'homeCountryText') {
+        // 2026-12-08：手填国家存在 cfg.p1.homeCountryText，通用 text 分支读 bc.homeCountryText ⇒ 填完回显成空
+        ctrl = '<input type="text" data-bread="homeCountryText" value="' + esc(String((cfg.p1 && cfg.p1.homeCountryText) || '')) + '" style="width:7em" placeholder="中国 / China / 43">';
       } else if (r.t === 'bool' && r.k === 'breadDonate') {
         ctrl = '<input type="checkbox" data-bread="' + r.k + '"' + ((cfg.p1 && cfg.p1.donationItemId) ? ' checked' : '') + '>';
       } else if (r.t === 'bool') {
@@ -6386,11 +7560,12 @@ function buildPurchaseRows(input) {
   //   level=练级模式（原来「未分配点」以下的所有内容）；gold=赚金币模式（挖金矿/快递任务/导购，各自右侧开关）
   function getView() {
     var v = (cfg.ui && cfg.ui.view) || 'main';
-    return (v === 'level' || v === 'gold') ? v : 'main';
+    // 2026-12-08 Human：导购子页（guide）只有连点 5 次才进得来
+    return (v === 'level' || v === 'gold' || v === 'guide') ? v : 'main';
   }
   function setView(v) {
     cfg.ui = cfg.ui || {};
-    cfg.ui.view = (v === 'level' || v === 'gold') ? v : 'main';
+    cfg.ui.view = (v === 'level' || v === 'gold' || v === 'guide') ? v : 'main';
     try { saveCfg(); } catch (e) { }
     render();
   }
@@ -6398,6 +7573,8 @@ function buildPurchaseRows(input) {
     try { if (el.root) el.root.setAttribute('data-view', getView()); } catch (e) { }
     try { renderViewSw(); } catch (e) { }
     try { renderGoldSec(); } catch (e) { }
+    // 2026-12-08 Human：导购是独立子页，内容单独渲染（不塞进赚金币模式的块里）
+    try { renderGuideSec(); } catch (e) { }
   }
   // 2026-12-06 Human：赚金币模式里两个功能的先后＝「先打开的开关」排第一
   // 2026-12-06 Human：顺序＝打开开关的先后，先打开的在最前面；关掉就从队列里移出
@@ -6446,8 +7623,9 @@ function buildPurchaseRows(input) {
         + '</div>';
     } else {
       box.innerHTML = '<div class="ecl-viewrow"><button data-act="viewBack" class="ecl-btn" style="flex:0 0 auto;width:auto;padding:3px 8px">← 返回</button>'
-        + '<span class="v">' + esc(v === 'gold' ? '赚金币模式' : '练级模式') + '</span>'
+        + '<span class="v">' + esc(v === 'gold' ? '赚金币模式' : (v === 'guide' ? '导购' : '练级模式')) + '</span>'
         + (v === 'gold' ? '<span class="ecl-sub ecl-prio" title="先打开开关的那个排第一：脚本按这个顺序干活">' + esc(goldOrderText()) + '</span>' : '')
+        + (v === 'guide' ? '<span class="ecl-sub ecl-prio" title="导购只算利润：用了 30 天市场历史价 + 汇率">买卖货 · 倒卖</span>' : '')
         + '</div>';
     }
   }
@@ -6504,8 +7682,9 @@ function buildPurchaseRows(input) {
     ));
     rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('用票：' + (tm === 'auto' ? '脚本算着买' : '先啃库存里的票，不够再买')
       + ' · Q' + tlo + ' → Q' + thi + '（左＝优先档，右＝最低可接受档；两格填一样就是只用这一档）') + '</span></div>');
-    // 导购：批注黄色（鲜艳），暂不开放
-    rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn" disabled>导购</button><span class="v ecl-guide" style="margin-left:8px">待开发</span></div>');
+    // 导购：批注黄色（鲜艳），对外仍然显示「待开发」——入口只靠这颗按钮连点 5 次（见 guideTap）
+    // 注意：不能挂 disabled —— 浏览器不会给 disabled 按钮派发 click，连点就收不到；外观靠 ecl-guide 保持"看着没开放"
+    rows.push('<div class="ecl-row"><button data-act="guideRun" class="ecl-btn ecl-goldbtn">导购</button><span class="v ecl-guide" style="margin-left:8px" title="还没开放">待开发</span></div>');
     box.innerHTML = rows.join('');
   }
   function syncRunBtn() {
@@ -6514,7 +7693,13 @@ function buildPurchaseRows(input) {
       var b = el.root.querySelector('[data-act="autoRun"]');
       if (!b) return;
       var on = !!AUTO.running;
-      var want = on ? ('■ 停止（运行中' + (AUTO.step && AUTO.step !== 'stopped' && AUTO.step !== 'done' ? ' · ' + AUTO.step : '') + '）') : '▶ 开始';
+      // 2026-12-08 Human：「等待中也必须看得出脚本还在跑」——等待时按钮上直接写恢复时刻，
+      //   不再是一句冷冰冰的 step 名（waiting），用户一眼能读成「它在等体力/次数，没死」。
+      var stepTxt = (AUTO.step && AUTO.step !== 'stopped' && AUTO.step !== 'done') ? AUTO.step : '';
+      if (on && AUTO.waiting) {
+        stepTxt = '等待中（' + (AUTO.waiting.why || '补给恢复') + '，' + autoClockText(AUTO.waiting.until - autoNow()) + ' 自动继续）';
+      }
+      var want = on ? ('■ 停止（运行中' + (stepTxt ? ' · ' + stepTxt : '') + '）') : '▶ 开始';
       if (b.textContent !== want) b.textContent = want;
       if (on) { if (!b.classList.contains('ecl-runon')) b.classList.add('ecl-runon'); }
       else if (b.classList.contains('ecl-runon')) b.classList.remove('ecl-runon');
@@ -6939,17 +8124,73 @@ function buildPurchaseRows(input) {
     breadBuyFails: 0, breadBuys: 0,
     allocs: 0, levelUps: 0, lastLevel: null,
     lastEnergy: null, lastMaxEnergy: null, timer: null,
-    hooks: { now: null, timer: null }
+    hooks: { now: null, timer: null },
+    // 2026-12-08 Human：补给见底不再「停机等人点开始」，而是保持 running 静默等待。
+    //   waiting = { code, why, until, ms }；面板/按钮据此显示「运行中 · 等待中（恢复 12:34）」
+    waiting: null
   };
 
   function autoNow() { return AUTO.hooks.now ? AUTO.hooks.now() : Date.now(); }
   function autoSleep(ms) { return new Promise(function (r) { setTimeout(r, Math.max(0, ms | 0)); }); }
   function autoMark(step, note) { AUTO.step = step; if (note) AUTO.note = note; renderSafe(); }
 
+  // 2026-12-08 Human：「至少让我知道脚本一直在运行，只是目前在等体力/食物次数恢复」。
+  //   做法：补给见底时不走 autoStop（那会把 running 置 false 并写三行停止日志，
+  //   用户看到的像是「脚本自己停了」），而是在循环里进入等待态：
+  //   running 保持 true、AUTO.step='waiting'、面板显示「等待中（恢复 hh:mm）」，
+  //   到点后自己醒来继续，全程不需要人点「开始」。
+  function autoClockText(ms) {
+    try {
+      var d = new Date(autoNow() + Math.max(0, ms | 0));
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    } catch (e) { return ''; }
+  }
+  // 等待时长：优先用服务端给的「下一次食物次数恢复还剩多少秒」，没有就按 45 分钟周期保守估。
+  //   夹在 60 秒~1 小时之间：太短会连着撞 400 超过限制，太长会错过真正恢复的时刻。
+  function autoSupplyWaitMs(gu) {
+    var eb = (gu && gu.energy_bars) || {};
+    var s = Number(eb.food_next_regen_in);
+    if (!isFinite(s) || s <= 0) s = Number(eb.food_regen_period) || 2700;
+    s = Math.min(3600, Math.max(60, s + 30));
+    return s * 1000;
+  }
+  function autoWaitBegin(code, why, ms) {
+    AUTO.waiting = { code: code, why: why, ms: ms | 0, until: autoNow() + (ms | 0) };
+    AUTO.step = 'waiting';
+    AUTO.note = why;
+    renderSafe();
+  }
+  function autoWaitEnd() {
+    AUTO.waiting = null;
+    if (AUTO.step === 'waiting') AUTO.step = 'train';
+    AUTO.note = '';
+    renderSafe();
+  }
+  // 仓库里还有没有能吃（Q2~Q5）的面包：医疗包耗尽时，只要还有面包，等食物次数回来就能继续练，
+  //   所以那种情况也该「等待」而不是「停机」。读不到库存就返回 null（宁可不许等，也不要空等 45 分钟）。
+  async function autoBreadCountNow() {
+    try {
+      var r = await apiRead('/account/inventory', { method: 'GET' });
+      var d = (r && r.data) || {};
+      var arr = d.food || [];
+      var n = 0;
+      for (var i = 0; i < arr.length; i++) {
+        var it = arr[i] || {};
+        var q = Number(it.quality);
+        if (q >= 2 && q <= 5) n += Number(it.amount) || 0;
+      }
+      return n;
+    } catch (e) { return null; }
+  }
+
   // 2026-12-06：食物次数/医疗包见底时不要就地躺平；按服务端给的恢复时刻排一次自动续跑。
   async function autoResumeMaybe(code) {
     if (!(cfg.p1 && cfg.p1.autoResume !== false)) return null;
-    if (!/E_(MEDIC_EXHAUSTED|BREAD_EXHAUSTED|SUPPLY_EXHAUSTED|BREAD_EAT_OFF)/.test(String(code || ''))) return null;
+    // 2026-12-08 用户口径：食物次数用完（E_FOOD_SLOTS_ZERO）也是「补给见底」的一种，
+    //   而且它是最常见的一种——每 45 分钟才回 1 次（food_regen_period 2700）。
+    //   原来这张码表不含它，结果一到「次数用光」就停在那里等人点「开始」；
+    //   补上之后按服务端 food_next_regen_in 的 eta 自动续跑，和别的补给见底同一套逻辑。
+    if (!/E_(MEDIC_EXHAUSTED|BREAD_EXHAUSTED|SUPPLY_EXHAUSTED|BREAD_EAT_OFF|FOOD_SLOTS_ZERO)/.test(String(code || ''))) return null;
     var waitS = 900;
     try {
       var u = await apiGetUser();
@@ -6991,7 +8232,6 @@ function buildPurchaseRows(input) {
   // 2026-12-07 Human：报警要闪（能看见），但用户点「我知道了」就停闪，原因继续留在面板上。
   function alertAckStop() {
     try {
-      state.alertAcked = true;
       if (el.root) el.root.classList.remove('ecl-alerting');
       if (state._titleBase) { document.title = state._titleBase; state._titleBase = ''; }
       log('info', '面板', '报警已确认：闪烁停止（问题还在：' + (state.pauseReason || '需要你手动处理一次人机验证') + '）');
@@ -6999,7 +8239,7 @@ function buildPurchaseRows(input) {
     } catch (e) { }
   }
   function eclAlert406(msg) {
-    try { state.need406 = true; state.need406at = Date.now(); state.alertAcked = false; } catch (e) { }
+    try { state.need406 = true; state.need406at = Date.now(); } catch (e) { }
     try { if (el.root) el.root.classList.add('ecl-alerting'); } catch (e) { }
     try { if (!state._titleBase) state._titleBase = String(document.title || ''); document.title = '⚠ 要过人机验证 · ' + state._titleBase; } catch (e) { }
     try { eclBeep(); } catch (e) { }
@@ -7039,7 +8279,7 @@ function buildPurchaseRows(input) {
     E_REFILL_FAILED: ['补能没成功（吃了也没把体力顶上去）', '看日志里「补能」那几行，多半是档位或开关问题，改完再点「开始」'],
     E_BREAD_EAT_OFF: ['吃面包这条链是关着的，体力见底也不会吃', '设置里打开「体力不足就吃」'],
     E_MEDIC_OFF: ['设置里取消了「使用医疗包」', '想用就勾上「使用医疗包」；不想用就保持关闭，脚本只靠面包与自然恢复'],
-    E_FOOD_SLOTS_ZERO: ['今天能吃的次数用完了（每 45 分钟才回 1 次）', '勾上「使用肾上腺素」可立刻重置次数；或者等一会儿再点「开始」，脚本也会自己续跑'],
+    E_FOOD_SLOTS_ZERO: ['今天能吃的次数用完了（每 45 分钟才回 1 次）', '勾上「使用肾上腺素」可立刻重置次数；或者不用管——开着「自动续跑」时脚本会照服务端的下一次恢复时刻自己再来一轮'],
     E_BREAD_NO_EDIBLE_IN_RANGE: ['设置里那几档面包库存都是 0', '放宽「吃面包顺序」的档位，或在「购买用来吃的面包」里换档'],
     E_BREAD_GAP_TOO_SMALL: ['体力缺口太小，按规则不值得吃一口', '正常现象：等体力掉下去自然会吃；想更积极就把「吃面包顺序」往下放'],
     E_MAX_LEVEL: ['到等级上限了，服务端不再给经验', '不是故障，可以停在这里；等上限放开或换号'],
@@ -7335,21 +8575,19 @@ function buildPurchaseRows(input) {
     }
     var cand = breadCandidates(inv, bc);
     if (!cand.ok) return { ok: false, eat: false, code: cand.code, note: cand.note };
-    // 阈值闸门已经判过「该吃了」，这里不再拿缺口和单档回能比大小（不然体力 5 时永远判「缺口太小」）。
+    // 2026-12-08 用户口径（原文：「具体吃Q几的面包、用Q几的机票，这些全是以用户在设置内手填为准，
+    //   你不能擅自决定用户吃的和用的」）：只按区间方向取第一档有货的（5→3 就是先 Q5），
+    //   不再按缺口大小自动降档。这一档回能比缺口大时会溢出上限——日志里说清楚，档位仍然照用户填的走。
     var rule = 'BELOW_THRESHOLD';
-    var pick = null;
-    for (var i = 0; i < cand.qs.length; i++) {
-      var c = cand.qs[i];
-      if (rule === 'ALWAYS_WHEN_BELOW_CAP') { pick = c; break; }
-      if (c.energy != null && gap >= c.energy) { pick = c; break; }
-    }
     if (cand.rangeTotal === 0) {
-      return { ok: true, eat: false, code: 'E_BREAD_NO_EDIBLE_IN_RANGE', gap: gap, qs: cand.qs, range: [cand.lo, cand.hi], rangeTotal: 0, rule: rule, note: '区间 [' + cand.lo + ',' + cand.hi + '] 内一份可吃的都没有' };
+      return { ok: true, eat: false, code: 'E_BREAD_NO_EDIBLE_IN_RANGE', gap: gap, qs: cand.qs, range: [cand.lo, cand.hi], rangeTotal: 0, rule: rule, note: '区间 [' + cand.lo + ',' + cand.hi + '] 内一份可吃的都没有（吃哪档由你在设置里填的区间决定，脚本不会自己换档去买）' };
     }
+    var pick = cand.qs.length ? cand.qs[0] : null;
     if (!pick) {
-      return { ok: true, eat: false, code: 'E_BREAD_GAP_TOO_SMALL', gap: gap, qs: cand.qs, range: [cand.lo, cand.hi], rangeTotal: cand.rangeTotal, rule: rule, note: '缺口 ' + gap + ' 小于区间内任一档的回体力' };
+      return { ok: true, eat: false, code: 'E_BREAD_NO_EDIBLE_IN_RANGE', gap: gap, qs: cand.qs, range: [cand.lo, cand.hi], rangeTotal: cand.rangeTotal, rule: rule, note: '区间 [' + cand.lo + ',' + cand.hi + '] 内当下没有库存' };
     }
-    return { ok: true, eat: true, pick: pick, qs: cand.qs, gap: gap, maxEnergy: maxE, energy: energy, range: [cand.lo, cand.hi], rangeTotal: cand.rangeTotal, rule: rule, priority: cand.priority, note: '' };
+    var overflow = (pick.energy != null) ? Math.max(0, Number(pick.energy) - gap) : 0;
+    return { ok: true, eat: true, pick: pick, qs: cand.qs, gap: gap, overflow: overflow, maxEnergy: maxE, energy: energy, range: [cand.lo, cand.hi], rangeTotal: cand.rangeTotal, rule: rule, priority: cand.priority, note: overflow > 0 ? ('按你填的顺序吃 Q' + pick.q + '：回 ' + pick.energy + '，缺口只有 ' + gap + '，多出的 ' + overflow + ' 会溢出上限（想省就改设置里的区间）') : '' };
   }
   // 买不买：只在「区间内可吃份数 = 0」时被调用。三停手：市场无货 / 货币不足 / 面包耗尽（面包耗尽由调用方判）。
   // ctx = { buyQStock(null=未读), offerPrice(null=未读), walletKeys:{gold,local}, failStreak }
@@ -7845,6 +9083,11 @@ function buildPurchaseRows(input) {
       // 属性点：每轮开头读一次；有点就全投耐力，位置必须在补给之前（医疗包按 max_energy 回满）。
       var alloc = null;
       try { alloc = await autoAllocateEndurance(gu); } catch (e) { return autoStop(autoErrorCode(e), (e && e.message) || ''); }
+      // 2026-12-08 Human 第 3 条：练级模式「每天自动工作一次」（勾了才动；每轮只试一次，服务端说上过了就不动）
+      if (cfg.p1 && cfg.p1.autoWork === true) {
+        try { var wk0 = await autoWorkTick(gu); if (wk0 && wk0.code) log('info', '工作', '自动工作：' + (wk0.note || wk0.code)); }
+        catch (e) { log('warn', '工作', '自动工作异常：' + ((e && e.message) || e)); }
+      }
       if (alloc && (alloc.code === 'E_ALLOC_UNVERIFIED' || alloc.code === 'E_ANTIBOT_406'
         || alloc.code === 'E_TOKEN_EXPIRED_401' || alloc.code === 'E_FORBIDDEN_403')) {
         return autoStop(alloc.code, alloc.note || '');
@@ -8041,6 +9284,33 @@ function buildPurchaseRows(input) {
                 continue;
               }
             } catch (e8) { }
+          }
+          // 2026-12-08 Human：「食物次数用光」照旧不当停机理由 —— 但也不该「停机 + 定时重启」，
+          //   而是保持 running 静默等到服务端给的下一次恢复时刻（面板一直显示运行中）。
+          //   与 autoResumeMaybe 的区别：那条是先停、再定时重启（日志里会出现三行「已停止」）；
+          //   这条根本不停止，日志只有一行「进入等待」，按钮一直是「■ 停止（运行中 · 等待中）」。
+          if (!(cfg.p1 && cfg.p1.waitForSupply === false)) {
+            var waitWhy = '';
+            var canWait = false;
+            if (refCode === 'E_FOOD_SLOTS_ZERO') { canWait = true; waitWhy = '等食物次数恢复'; }
+            else if (refCode === 'E_MEDIC_EXHAUSTED') {
+              // 医疗包没了但仓库里还有面包：等食物次数回来就能继续吃 → 也属于「等待」而不是「停机」
+              var breadLeft = await autoBreadCountNow();
+              if (breadLeft === null) { log('warn', 'AUTO', '库存读不到，不敢空等 45 分钟：按旧规则停机'); }
+              else if (breadLeft > 0) { canWait = true; waitWhy = '等食物次数恢复（面包还有 ' + breadLeft + ' 份）'; }
+              else { log('info', 'AUTO', '医疗包和面包都没了：等次数也没用，按旧规则停机'); }
+            }
+            if (canWait) {
+              var waitMs2 = autoSupplyWaitMs(gu);
+              autoWaitBegin(refCode, waitWhy, waitMs2);
+              log('info', 'AUTO', '进入等待：' + ((ref && ref.note) || refCode) + '；' + waitWhy + '，预计 ' + autoClockText(waitMs2) + ' 自动继续（脚本仍在运行，不用点「开始」）');
+              await autoSleep(waitMs2);
+              autoWaitEnd();
+              log('ok', 'AUTO', '等待结束（应该已经回了一次次数）：继续练级');
+              AUTO.restockTries = 0;
+              try { gu = await apiGetUser(); } catch (eWait2) { }
+              continue;
+            }
           }
           // #41：面包耗尽也是「这一轮自然跑完」，不是故障码（买前判的结论已写进 ref.buy）
           if (refCode === 'E_MEDIC_EXHAUSTED' || refCode === 'E_MEDIC_NOT_DUE' || refCode === 'E_SUPPLY_EXHAUSTED' || refCode === 'E_SUPPLY_QTY_UNKNOWN' || refCode === 'E_BREAD_EXHAUSTED' || refCode === 'E_BREAD_EAT_OFF') {
@@ -8348,7 +9618,10 @@ function buildPurchaseRows(input) {
         }, 1500);
       }
     } else {
-      log('warn', '启动', '总开关或 P0 模块关闭，不发起任何请求');
+      // 2026-12-08：新注入用户默认 master=false（FIRST_RUN_OFF），这句就是给他的第一行提示
+      log('warn', '启动', cfgFirstRun
+        ? '首次注入：总开关与所有自动化开关默认关闭，不发起任何请求；要跑请在面板勾上「总开关」，再到设置里逐项勾选'
+        : '总开关或 P0 模块关闭，不发起任何请求');
     }
 
     // 自动巡检（#161 起默认开，20 分钟一次；复用这一个 setInterval，不新开定时器）
@@ -10456,6 +11729,9 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
   // 本轮是 P0：即使有人从控制台调 API，也只可能走白名单
   W.__ECL_DEBUG__ = {
     version: VERSION,
+    // 2026-12-08 用户口径落点：吃面包/用机票的档位一律以设置里手填的区间为准。
+    //   这里把判定函数直接暴露出来，方便在控制台看「按你填的顺序会吃哪档、飞哪档」。
+    qtokens: { ticketOrder: parseTicketQs, ticketText: function () { return '[' + parseTicketQs().map(function (x) { return 'Q' + x; }).join(' → ') + ']'; }, bread: { plan: breadEatPlan, cands: breadCandidates, range: breadRange } },
     cfg: cfg,
     state: state,
     keyFor: keyFor,
@@ -10485,11 +11761,13 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       daily: { scan: dailyScan },
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
-    mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne, q3Low: q3MarketLow },
+    mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, buyTickets: courierBuyTickets, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne, q3Low: q3MarketLow },
       antibot: { open: antibotOpen, post: antibotPost },
     alert: { ack: alertAckStop, on: eclAlert406, off: eclAlert406Clear },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
-    war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew },
+    war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew, weapons: warWeapons, pick: warPickWeapon, dm: WAR_WEAPON_DM, questPlan: warQuestPlan },
+    // 2026-12-08 导购（倒卖）：入口、扫价、判买/判卖、机票选择与下单、日志
+    guide: { enter: guideEnter, scan: guideScanTick, hist: guideHistOf, buyJudge: guideBuyJudge, sellJudge: guideSellJudge, sum: function () { return guideCfg().sum; }, stash: function () { return (guideCfg().stash || []); }, log: glogArr, logText: function () { return glogArr().map(function (x) { return x.msg; }).join('\n'); }, ladder: guideTicketLadder, pickTicket: guidePickTicket, buyTicket: guideBuyTicket, offers: guideOffers, vat: guideVatOf, spread: guideSpread },
     tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget },
       restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
@@ -10510,13 +11788,41 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     fx: { rateFor: fxRateFor, ensureLocal: fxEnsureLocal, cache: fxCache, ticketPct: TICKET_ENERGY_PCT },
     xm: { compare: xmCompare, fresh: xmCompareFresh, min: xmMinOffer, countries: xmCountries, verify: xmVerifyBeforeBuy, cache: xmCache },
     ticket: { plan: tripPlanFor, qs: parseTicketQs, energyPerGold: energyPerGoldUnit },
-    quests: { scan: questScan },
+    quests: { scan: questScan, goal: questGoal, wants: questWants },
     travel: { plan: travelPlanTo, to: travelTo, regions: travelRegions },
-    work: { status: workStatus, offers: workOffers, shift: workShift, state: workState },  // 2026-12-06：经济线第一格（上班） // 2026-12-06：汇率/换汇可观测可调用
+    work: { status: workStatus, offers: workOffers, shift: workShift, auto: autoWorkTick, state: workState },  // 2026-12-06：经济线第一格（上班）；2026-12-08 加 auto（每天自动工作一次） // 2026-12-06：汇率/换汇可观测可调用
     // 2026-12-07：把 406 提醒的开关也挂到 debug 上，好让探针能验「红框 + 标题」真的会亮、也能验消掉
     alert406: { on: eclAlert406, off: eclAlert406Clear },
     stopWhy: stopHumanWhy,
     updateCheck: checkUpdateNow, updateApply: applyUpdate, readPatch: readPatch, patchKey: PATCH_KEY, version: VERSION, updateUrl: UPDATE_URL,
+    // 2026-12-08：把存储层挂出来，纯粹为了「模拟新用户」这类验证能清/写 GM 存储
+    //（GM 存储不在页面 localStorage 里，光清 localStorage 是空操作——踩过一次）
+    store: {
+      get: rawGet, set: rawSet, del: rawDel,
+      keys: function () {
+        var out = [];
+        try {
+          for (var i = 0; i < localStorage.length; i++) {
+            var k = localStorage.key(i);
+            if (k && k.indexOf('ecl:') === 0) out.push(k);
+          }
+        } catch (e) { }
+        return out;
+      },
+      gm: function () { return !!GM_AVAILABLE; }
+    },
+    // 2026-12-08：首次运行判定的现场快照（验「新注入默认全关」时用）
+    fresh: function () {
+      var anyEcl = false, ls = [];
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var k = localStorage.key(i) || '';
+          ls.push(k);
+          if (k.indexOf(NS + ':') === 0 && k !== PATCH_KEY) anyEcl = true;
+        }
+      } catch (e) { }
+      return { flag: cfgFirstRun, candidate: cfgFirstRunCandidate, anyEcl: anyEcl, cfgKey: keyFor('cfg'), rawCfgSaved: rawGet(keyFor('cfg')) !== undefined, atLoad: loadDiag, ls: ls };
+    },
     // 排查包导出（门禁用它取数，不额外暴露任何内部状态）
     diag: {
       build: buildLogBundle, redact: redactText, leak: leakScan, env: logEnvSnapshot,
