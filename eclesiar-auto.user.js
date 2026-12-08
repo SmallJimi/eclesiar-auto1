@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.21
+// @version      0.6.22
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.21';
+  var VERSION = '0.6.22';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3154,7 +3154,17 @@ function buildPurchaseRows(input) {
         arr = (j2 && Array.isArray(j2.data)) ? j2.data : [];
       }
       xmCache.countries = arr.filter(function (c) { return c && c.currency && c.currency.id; })
-        .map(function (c) { return { id: Number(c.id), name: String(c.name || ''), curId: Number(c.currency.id), curName: String(c.currency.name || '') }; });
+        .map(function (c) {
+          // 2026-12-08：历史上这里只留 id/name/curId/curName，后果是「按国查税率」永远拿到 null
+          // （导购/卖货要 VAT、进口税），所以把 laws 的两项一起留下（附加字段，不影响原消费方）。
+          var laws = (c && c.laws) || {};
+          var vat = Number(laws.vat != null ? laws.vat : laws.vat_rate);
+          var imp = Number(laws.import_taxes != null ? laws.import_taxes : laws.import_tax);
+          return {
+            id: Number(c.id), name: String(c.name || ''), curId: Number(c.currency.id), curName: String(c.currency.name || ''),
+            vat: isFinite(vat) ? vat : null, importTax: isFinite(imp) ? imp : null
+          };
+        });
       xmCache.atC = Date.now();
       log('info', 'XM', '国家表 ' + xmCache.countries.length + ' 国（带币种）');
     } catch (e) { log('warn', 'XM', '读国家表失败：' + ((e && e.message) || e)); }
@@ -4839,7 +4849,7 @@ function buildPurchaseRows(input) {
     var regs = await travelRegions(cid);
     if (!regs.length) return { ok: false, code: 'E_TRAVEL_NO_REGION', countryId: cid };
     var dest = regs.slice().sort(function (a, b) { return (Number(b.population) || 0) - (Number(a.population) || 0); })[0];
-    var curId = (c.currency && c.currency.id != null) ? Number(c.currency.id) : null;
+    var curId = (c.curId != null) ? Number(c.curId) : null; // xmCountries() 只有 {id,name,curId,curName}
     // 机票只能在「当前所在国」的市场买，所以票价/耗能按出发国算；目的国只用来定落脚区域
     var fromCid = Number((state.snapshot && state.snapshot.countryId) || 18);
     var fromCur = Number((state.snapshot && state.snapshot.currencyId) || 17);
@@ -4847,7 +4857,7 @@ function buildPurchaseRows(input) {
     var cur = (state.snapshot && state.snapshot.region && state.snapshot.region.country) ? state.snapshot.region.country.id : 18;
     return {
       ok: !!tp.ok, code: tp.ok ? 'E_TRAVEL_PLAN_OK' : (tp.code || 'E_TRAVEL_PLAN_FAIL'),
-      country: { id: cid, name: c.name, currencyId: curId, currency: (c.currency && c.currency.name) || '' },
+      country: { id: cid, name: c.name, currencyId: curId, currency: (c.curName || '') },
       region: { id: dest.id, name: dest.name, population: dest.population },
       fromCountryId: fromCid, fromCurrencyId: fromCur, ticket: tp, note: tp.ok ? ('飞 ' + c.name + '/' + dest.name + '：票 ' + (tp.q ? 'Q' + tp.q : '无') + ' + 耗能 ≈ ' + fmtNum(tp.totalGold) + ' G') : (tp.note || '')
     };
@@ -4903,11 +4913,78 @@ function buildPurchaseRows(input) {
       + xmTripHtml(r);
   }
 
-  var fxCache = { at: 0, rates: {} };
-  async function fxRateFor(curId) {
+  var fxCache = { at: 0, rates: {}, info: {}, hist: {} };
+  // 2026-12-08 Human：有人会故意挂「1 金币兑 1 单位本币」这种假汇率来骗脚本（挂单量往往只有 0.01–1），
+  // 飞过去才发现真实汇率差几十上百倍，货的实际价格直接翻倍。
+  // 所以汇率不能只取「最低挂牌价」：按挂单量做加权中位数 + 跟 30 天历史汇率对一遍，偏离过大就判可疑。
+  var FX_SUSPECT_RATIO = 3;      // 现价与历史中位数差 3 倍以上 ⇒ 可疑（不拿它算钱）
+  var FX_SPREAD_SUSPECT = 50;    // 没有历史时，盘口最高/最低差 50 倍以上 ⇒ 先判可疑，宁可不做
+  function fxMedianOf(nums) {
+    var a = (nums || []).filter(function (x) { return isFinite(Number(x)) && Number(x) > 0; }).map(Number).sort(function (p, q) { return p - q; });
+    if (!a.length) return null;
+    var m = Math.floor(a.length / 2);
+    return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+  }
+  async function fxHistRate(curId) {
     var key = String(curId);
-    if (fxCache.rates[key] != null && (Date.now() - fxCache.at) < 600000) return fxCache.rates[key];
-    var r = null;
+    if (fxCache.hist[key] !== undefined) return fxCache.hist[key];
+    var doc = null;
+    try { doc = await mhGet('fx', 'cur:' + key); } catch (e) { doc = null; }
+    var rows = (doc && Array.isArray(doc.d)) ? doc.d : [];
+    var vals = [];
+    for (var i = 0; i < rows.length; i++) { var r = Number(rows[i] && rows[i][1]); if (isFinite(r) && r > 0) vals.push(r); }
+    var med = fxMedianOf(vals);
+    fxCache.hist[key] = med;
+    return med;
+  }
+  // 纯函数：盘口 → 稳健汇率。rows = [{rate, amount}]（/market/coin/get?transaction=SELL）
+  function fxRobustPick(rows, hist) {
+    var list = [];
+    for (var i = 0; i < (rows || []).length; i++) {
+      var rt = Number(rows[i] && rows[i].rate), am = Number(rows[i] && rows[i].amount);
+      if (!isFinite(rt) || rt <= 0) continue;
+      if (!isFinite(am) || am <= 0) am = 0;
+      list.push({ rate: rt, amount: am });
+    }
+    if (!list.length) return { ok: false, code: 'E_FX_NO_OFFER', why: '这个币种没有 SELL 挂单' };
+    list.sort(function (p, q) { return p.rate - q.rate; });
+    var total = 0, minR = list[0].rate, maxR = list[list.length - 1].rate;
+    for (var j = 0; j < list.length; j++) total += list[j].amount;
+    // 加权中位数：挂单量大的价位才算「市场汇率」，1 张 0.01 的假单改不了它
+    var acc = 0, medR = list[0].rate, medShare = 1;
+    if (total > 0) {
+      for (var k = 0; k < list.length; k++) { acc += list[k].amount; if (acc >= total / 2) { medR = list[k].rate; medShare = total ? (list[k].amount / total) : 0; break; } }
+    } else {
+      medR = fxMedianOf(list.map(function (x) { return x.rate; }) || []) || list[0].rate;   // 全都没量：退回普通中位数
+      medShare = 0;
+    }
+    var out = { ok: true, rate: medR, method: 'weighted-median', offersN: list.length, min: minR, max: maxR, depth: total, medShare: medShare, hist: (isFinite(Number(hist)) && Number(hist) > 0) ? Number(hist) : null, suspect: false, why: null };
+    var h = out.hist;
+    if (h != null) {
+      var ratio = medR > h ? (medR / h) : (h / medR);
+      if (ratio >= FX_SUSPECT_RATIO) {
+        // 现价和历史差太多：宁可拿历史中位数算钱，也不信这个盘口
+        out.suspect = true;
+        out.why = '盘口汇率 ' + medR + ' 与 30 天历史 ' + h + ' 差 ' + (Math.round(ratio * 100) / 100) + ' 倍';
+        out.rate = h; out.method = 'hist-median';
+      }
+    } else if (minR > 0 && (maxR / minR) >= FX_SPREAD_SUSPECT) {
+      out.suspect = true;
+      out.why = '盘口从 ' + minR + ' 到 ' + maxR + ' 差 ' + Math.round(maxR / minR) + ' 倍，又没有历史可对照（先不用它算钱）';
+      out.rate = null; out.method = 'refuse';
+    }
+    if (out.rate != null && total > 0 && medShare > 0 && medShare < 0.03 && out.method === 'weighted-median') {
+      // 中位数只由一个薄单撑着（<3% 的量）：也标可疑，但仍给出数值供人看
+      out.suspect = true;
+      out.why = '撑住中位数的挂单只占 ' + (Math.round(medShare * 1000) / 10) + '% 的量';
+    }
+    return out;
+  }
+  async function fxRateInfo(curId, opts) {
+    var key = String(curId);
+    var ttl = (opts && opts.ttlMs != null) ? Number(opts.ttlMs) : 600000;
+    if (fxCache.info[key] && (Date.now() - (fxCache.info[key].at || 0)) < ttl) return fxCache.info[key];
+    var info = { ok: false, cur: Number(key), at: Date.now(), code: 'E_FX_UNKNOWN' };
     try {
       var resp = await rawFetch(API + '/market/coin/get', {
         method: 'POST', credentials: 'omit', cache: 'no-store',
@@ -4916,14 +4993,41 @@ function buildPurchaseRows(input) {
       });
       var j = await resp.json();
       var arr = (j && Array.isArray(j.data)) ? j.data : [];
-      for (var i = 0; i < arr.length; i++) { var rt = Number(arr[i].rate); if (isFinite(rt) && rt > 0 && (r == null || rt < r)) r = rt; }
-      if (r != null) { fxCache.at = Date.now(); fxCache.rates[key] = r; try { mhRecordFx(key, r); } catch (e) { } }
+      var hist = await fxHistRate(key);
+      var pick = fxRobustPick(arr, hist);
+      if (pick.ok) {
+        info = { ok: pick.rate != null, cur: Number(key), at: Date.now(), rate: pick.rate, method: pick.method, suspect: !!pick.suspect, why: pick.why, offersN: pick.offersN, min: pick.min, max: pick.max, depth: pick.depth, medShare: pick.medShare, hist: pick.hist, code: pick.rate == null ? 'E_FX_SUSPECT_REFUSED' : 'OK' };
+        if (info.ok) {
+          fxCache.rates[key] = pick.rate;
+          fxCache.at = Date.now();
+          try { mhRecordFx(key, pick.rate); } catch (e) { }
+        } else {
+          fxCache.rates[key] = null;
+        }
+        if (pick.suspect) {
+          // 每个币种只报一次，免得把日志淹了
+          var sk = 'suspectLog:' + key;
+          if (!fxCache[sk]) { fxCache[sk] = true; log('warn', 'FX', '汇率可疑 currency=' + key + '：' + pick.why + (pick.method === 'hist-median' ? '（改用 30 天历史 ' + pick.rate + ' G 算钱）' : '（这一国先不算钱）')); }
+        }
+      } else {
+        info = Object.assign(info, { code: pick.code, why: pick.why });
+      }
       // 2026-12-06：比对 53 国时每个币种都会走到这里，全打印会把日志淹掉 —— 只留本国币那行
       if (String(key) === String((state.snapshot && state.snapshot.currencyId) || 17)) {
-        log('info', 'FX', '汇率 currency=' + key + '：1 本币 = ' + (r == null ? '?' : r) + ' G（SELL 盘口 ' + arr.length + ' 条）');
+        log('info', 'FX', '汇率 currency=' + key + '：1 本币 = ' + (info.rate == null ? '?' : info.rate) + ' G（' + (info.method || '-') + ' · SELL 盘口 ' + arr.length + ' 条 · 中位量占比 ' + (info.medShare == null ? '-' : (Math.round(info.medShare * 1000) / 10) + '%') + '）');
       }
-    } catch (e) { log('warn', 'FX', '汇率读失败 currency=' + key + '：' + (e && e.message ? e.message : e)); }
-    return r;
+    } catch (e) {
+      log('warn', 'FX', '汇率读失败 currency=' + key + '：' + (e && e.message ? e.message : e));
+      info = { ok: false, cur: Number(key), at: Date.now(), code: 'E_FX_FETCH_FAIL', why: String((e && e.message) || e) };
+    }
+    fxCache.info[key] = info;
+    return info;
+  }
+  async function fxRateFor(curId) {
+    var key = String(curId);
+    if (fxCache.rates[key] !== undefined && (Date.now() - fxCache.at) < 600000) return fxCache.rates[key];
+    var info = await fxRateInfo(key);
+    return info && info.ok ? info.rate : null;
   }
   // 本币不够时用金币吃最便宜的 SELL 挂单（这是换汇，不是游戏写动作；不走写预算，但要活动信号）
     // ===== 2026-12-06 Human：P0 —— 换汇不是「先换一笔钱」，而是「先算清要买的东西值多少」 =====
@@ -5767,7 +5871,8 @@ function buildPurchaseRows(input) {
     try {
       var cs = await xmCountries();
       var c = (cs || []).filter(function (x) { return Number(x.id) === Number(cid); })[0];
-      var vat = c && c.laws && (c.laws.vat != null ? c.laws.vat : null);
+      // xmCountries() 现在把 laws.vat 一起留下来了（以前只留币种 ⇒ 这里恒 null，判定全被"VAT 读不到"挡死）
+      var vat = c && (c.vat != null ? c.vat : (c.laws && c.laws.vat));
       vat = Number(vat);
       return isFinite(vat) ? vat : null;
     } catch (e) { return null; }
@@ -5914,66 +6019,159 @@ function buildPurchaseRows(input) {
     } else glogPush('warn', 'GUIDE', '机票下单失败：' + String((res && (res.code || res.note)) || ''));
     return { ok: !!(res && res.ok), code: res && res.code, pick: pick, offer: { id: off.id, value: off.value } };
   }
+  // 2026-12-08 Human 第 1 条：导购扫的是**全球**市场 —— 既然是倒货，就不可能只盯本国。
+  //   53 国分几轮扫（每轮 GUIDE_SCAN_PER_TICK 国，本国优先、其余轮转），同一国 10 分钟内不重复拉。
+  //   每国的「便宜」按该国自己的 30 天历史判（本币口径）；换算成金币只用来排名、看预算、看路费。
+  //   汇率可疑的国家（有人挂假汇率）直接跳过，不拿它的盘口算钱。
+  var guideRot = { idx: 0, seen: {} };
+  var GUIDE_SCAN_PER_TICK = 10;
+  var GUIDE_BOOK_FRESH_MS = 10 * 60 * 1000;
   async function guideScanTick(force) {
     var g = guideCfg();
     if (!guideModeOn()) return { ok: false, code: 'E_GUIDE_OFF' };
     try {
-      var cid = Number((state.snapshot && state.snapshot.countryId) || 18);
+      var ownCid = Number((state.snapshot && state.snapshot.countryId) || 18);
       var books = await mhAll('books');
-      var offers = await guideOffers(cid).catch(function () { return []; });
-      if (offers && offers.length) { try { await mhRecordScan(cid, offers, true); } catch (e) { } }
-      if (!books || !books.length) {
-        g.last = { ok: false, code: 'E_GUIDE_NO_HISTORY', at: Date.now(), rows: [] };
-        glogPush('warn', 'GUIDE', '历史库还是空的：先在赚金币模式里扫几轮市场（或等脚本自己采）');
+      var cs = await xmCountries();
+      var all = (cs || []).filter(function (c) { return c && c.id != null; });
+      if (!all.length) {
+        g.last = { ok: false, code: 'E_GUIDE_NO_COUNTRIES', at: Date.now(), rows: [] };
+        glogPush('warn', 'GUIDE', '国家表读不到（E_GUIDE_NO_COUNTRIES），这一轮不算');
         return g.last;
       }
-      var vat = await guideVatOf(cid);
-      var buyRows = [], sellRows = [];
-      var agg = mhAggregate(offers || []);
-      // ── 判买：同一国家内，现价明显低于 30 天均价 → 买
-      for (var i = 0; i < agg.length; i++) {
-        var a = agg[i];
-        var hist = guideHistOf(books, cid, a.item, a.q);
-        if (!hist) continue;
-        var jd = guideBuyJudge(hist, a.min, a.sup, vat, g);
-        if (!jd.ok) continue;
-        buyRows.push({ item: a.item, q: a.q, name: a.name, price: a.min, sup: a.sup, hist: hist, judge: jd, cid: cid });
-      }
-      buyRows.sort(function (x, y) { return y.judge.expProfit - x.judge.expProfit; });
-      // ── 判卖：仓库待定里的货，现价够本就走
-      var stash = Array.isArray(g.stash) ? g.stash : [];
-      for (var s = 0; s < stash.length; s++) {
-        var it = stash[s];
-        if (!it || it.n <= 0) continue;
-        var cur = null;
-        for (var k = 0; k < agg.length; k++) {
-          if (Number(agg[k].item) === Number(it.item) && Number(agg[k].q) === Number(it.q)) { cur = agg[k]; break; }
+      var order = all.filter(function (c) { return Number(c.id) === ownCid; }).concat(all.filter(function (c) { return Number(c.id) !== ownCid; }));
+      var perTick = force ? Math.min(order.length, GUIDE_SCAN_PER_TICK * 2) : GUIDE_SCAN_PER_TICK;
+      var aggByCid = {}, fxByCid = {}, scanned = [], skippedFx = [], offersTotal = 0, buyRows = [], sellRows = [];
+      var stat = { rows: 0, hist: 0, judged: 0 };
+      var nScan = 0, guard = 0;
+      while (nScan < perTick && guard < order.length * 3) {
+        guard++;
+        var c = order[guideRot.idx % order.length];
+        guideRot.idx = (guideRot.idx + 1) % order.length;
+        var cid = Number(c.id);
+        if (!force && (Date.now() - (guideRot.seen[cid] || 0)) < GUIDE_BOOK_FRESH_MS) continue;
+        nScan++;
+        guideRot.seen[cid] = Date.now();
+        var offers = null;
+        try { offers = await guideOffers(cid); } catch (e) { offers = []; }
+        if (!offers || !offers.length) continue;
+        offersTotal += offers.length;
+        scanned.push({ cid: cid, name: c.name, n: offers.length });
+        try { await mhRecordScan(cid, offers); } catch (e) { }
+        var agg = mhAggregate(offers);
+        aggByCid[cid] = agg;
+        var curId = (c.curId != null) ? Number(c.curId) : null; // xmCountries() 的形状是 {id,name,curId,curName}，没有 currency 嵌套
+        var fx = null;
+        try { fx = curId == null ? { ok: false, why: '这一国没有币种' } : await fxRateInfo(curId); } catch (e) { fx = { ok: false, why: String((e && e.message) || e) }; }
+        fxByCid[cid] = fx;
+        if (!fx || !fx.ok) { skippedFx.push({ cid: cid, name: c.name, why: (fx && (fx.why || fx.code)) || '汇率算不出' }); continue; }
+        var vat = await guideVatOf(cid);
+        for (var i = 0; i < agg.length; i++) {
+          var a = agg[i];
+          if (!a) continue;
+          stat.rows++;
+          var hist = guideHistOf(books, cid, a.item, a.q);
+          if (!hist) continue;
+          stat.hist++;
+          var jd = guideBuyJudge(hist, a.min, a.sup, vat, g);
+          if (!jd.ok) {
+            // 归纳"为什么没通过"：数字抹成 # 再计数，避免每个价位一条
+            var wk = String(jd.why || '不通过').replace(/[0-9]+(\.[0-9]+)?/g, '#');
+            stat.reasons = stat.reasons || {};
+            stat.reasons[wk] = (stat.reasons[wk] || 0) + 1;
+            continue;
+          }
+          stat.judged++;
+          buyRows.push({
+            cid: cid, cname: c.name, curId: curId, fx: Number(fx.rate), fxSuspect: !!fx.suspect,
+            item: a.item, q: a.q, name: a.name, sup: a.sup,
+            priceLocal: Number(a.min), priceGold: Number(a.min) * Number(fx.rate),
+            refLocal: jd.ref, targetLocal: jd.target, expProfitLocal: jd.expProfit, expProfitGold: Number(jd.expProfit) * Number(fx.rate),
+            judge: jd, own: cid === ownCid
+          });
         }
+      }
+      // 排名：先按每件预计净赚（金币）；再给前几名补上「飞过去的路费」
+      buyRows.sort(function (x, y) { return (y.expProfitGold - x.expProfitGold) || (x.own ? -1 : 1); });
+      var top = buyRows.slice(0, 6);
+      for (var t2 = 0; t2 < top.length; t2++) {
+        var tr = top[t2];
+        if (tr.own) { tr.travelGold = 0; continue; }
+        try {
+          var tp = await travelPlanTo(tr.cid);
+          tr.travelGold = (tp && tp.ok && tp.ticket && tp.ticket.totalGold != null) ? Number(tp.ticket.totalGold) : null;
+          tr.travelWhy = (tp && tp.ok) ? null : ((tp && (tp.note || tp.code)) || '路费算不出');
+        } catch (e) { tr.travelGold = null; tr.travelWhy = String((e && e.message) || e); }
+      }
+      // 仓库待定：只看这一轮真扫到的国家（没扫到就等下一轮，不拿旧价猜）
+      var stash = Array.isArray(g.stash) ? g.stash : [];
+      for (var s2 = 0; s2 < stash.length; s2++) {
+        var it = stash[s2];
+        if (!it || it.n <= 0) continue;
+        var agg2 = aggByCid[Number(it.cid)];
+        if (!agg2 || !agg2.length) continue;
+        var cur = null;
+        for (var k = 0; k < agg2.length; k++) { if (Number(agg2[k].item) === Number(it.item) && Number(agg2[k].q) === Number(it.q)) { cur = agg2[k]; break; } }
         if (!cur) continue;
         var sj = guideSellJudge(guideHistOf(books, it.cid, it.item, it.q), cur.min, await guideVatOf(it.cid), it.buyPrice, g);
-        sellRows.push({ it: it, cur: cur, judge: sj });
+        sellRows.push({ it: it, cur: cur, judge: sj, cid: Number(it.cid) });
       }
-      // ── 报告 + 真动作
-      if (buyRows.length) glogPush('info', 'GUIDE', '发现 ' + buyRows.length + ' 个便宜货（现价低于 30 天中位数，均价只作参考）');
-      if (buyRows.length && g.trade === true && g.monitor === true) {
-        if (buyRows[0].price * 1 > guideBudget()) glogPush('warn', 'GUIDE', '预算 ' + fmtNum(guideBudget()) + ' G 买不起最便宜的候选（' + fmtNum(buyRows[0].price) + ' G/件）');
-        else await guideBuyOnce(buyRows[0], vat, g).catch(function (e) { glogPush('err', 'GUIDE', '买入异常：' + String((e && e.message) || e)); });
-      } else if (buyRows.length) {
-        var top = buyRows[0];
-        glogPush('info', 'GUIDE', (top.judge.bargain ? '【超低价投放】' : '') + '候选：Q' + top.q + ' ' + (top.name || ('#' + top.item)) + ' 现价 ' + fmtNum(top.price) + ' G · 30 天中位数 ' + fmtNum(top.judge.ref)
-          + ' G（均价 ' + fmtNum(top.judge.avgRef) + ' 仅参考，低 ' + (Math.round(top.judge.dropPct * 10) / 10) + '%）· 目标卖价 ' + fmtNum(top.judge.target) + ' G · 每件预计净赚 ' + fmtNum(top.judge.expProfit) + ' G（已扣 ' + fmtNum(top.judge.vatPct) + '% VAT）');
+      // ── 报告
+      glogPush('info', 'GUIDE', '全球扫了 ' + scanned.length + ' 国 / ' + offersTotal + ' 条挂单' + (skippedFx.length ? ('，汇率可疑跳过 ' + skippedFx.length + ' 国') : '') + (scanned.length ? '（' + scanned.slice(0, 6).map(function (x) { return x.name; }).join('、') + (scanned.length > 6 ? '…' : '') + '）' : ''));
+      for (var f = 0; f < skippedFx.length && f < 3; f++) glogPush('warn', 'GUIDE', '汇率可疑跳过 ' + skippedFx[f].name + '：' + skippedFx[f].why);
+      for (var b2 = 0; b2 < top.length; b2++) {
+        var r2 = top[b2];
+        glogPush('info', 'GUIDE', (r2.judge.bargain ? '【超低价投放】' : '') + '候选：' + r2.cname + ' · Q' + r2.q + ' ' + (r2.name || ('#' + r2.item))
+          + ' 现价 ' + fmtNum(r2.priceGold) + ' G（本币 ' + fmtNum(r2.priceLocal) + '）· 30 天中位数 ' + fmtNum(r2.refLocal * r2.fx) + ' G（均价 ' + fmtNum(r2.judge.avgRef * r2.fx) + ' 仅参考，低 ' + (Math.round(r2.judge.dropPct * 10) / 10) + '%）'
+          + ' · 目标 ' + fmtNum(r2.targetLocal * r2.fx) + ' G · 每件预计净赚 ' + fmtNum(r2.expProfitGold) + ' G'
+          + (r2.own ? '（本国，不用飞）' : (r2.travelGold == null ? '（路费算不出：' + (r2.travelWhy || '') + '）' : '（要飞过去，路费约 ' + fmtNum(r2.travelGold) + ' G）')));
+      }
+      if (!top.length) {
+        var whyTop = [];
+        try {
+          var rk = Object.keys(stat.reasons || {}).sort(function (x, y) { return (stat.reasons[y] || 0) - (stat.reasons[x] || 0); }).slice(0, 2);
+          for (var ri = 0; ri < rk.length; ri++) whyTop.push(rk[ri] + '×' + stat.reasons[rk[ri]]);
+        } catch (e) { }
+        glogPush('info', 'GUIDE', '全球这一轮没有便宜到值得买的货（要低于 30 天中位数 ' + fmtNum(g.buyBelowPct || 25) + '% 或跌破 p25 才算）'
+          + '｜这一轮 ' + stat.rows + ' 条货：有历史记录 ' + stat.hist + ' 条、判定通过 ' + stat.judged + ' 条'
+          + (whyTop.length ? '；没过的主因：' + whyTop.join('、') : '')
+          + (stat.hist < stat.rows ? '（历史库要 ≥' + (g.minDays || 3) + ' 天、且这国这货在库里出现过，攒够之前大部分会被跳过）' : ''));
+      }
+      // ── 真动作（买卖开关 + tradeVerified 都开才下手；跨国自动下单链路还没验证过就只记候选）
+      if (top.length && g.trade === true && g.monitor === true) {
+        if (g.tradeVerified !== true) glogPush('warn', 'GUIDE', '买卖开关开着，但跨国自动下单链路还没验证过（tradeVerified=false），只记候选不下单');
+        else {
+          var first = top[0];
+          if (first.priceGold > guideBudget()) glogPush('warn', 'GUIDE', '预算 ' + fmtNum(guideBudget()) + ' G 买不起最便宜的候选（' + fmtNum(first.priceGold) + ' G/件）');
+          else await guideBuyOnce(first, await guideVatOf(first.cid), g).catch(function (e) { glogPush('err', 'GUIDE', '买入异常：' + String((e && e.message) || e)); });
+        }
       }
       for (var z = 0; z < sellRows.length; z++) {
         var sr = sellRows[z];
         if (sr.judge.ok) {
-          glogPush('info', 'GUIDE', '可卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' G · 我买在 ' + fmtNum(sr.it.buyPrice) + ' G · 扣税到手 ' + fmtNum(sr.judge.netPer) + ' G（每件赚 ' + fmtNum(sr.judge.profitPer) + ' G）');
-          if (g.trade === true) await guideSellOnce(sr).catch(function (e) { glogPush('err', 'GUIDE', '挂卖异常：' + String((e && e.message) || e)); });
+          glogPush('info', 'GUIDE', '可卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' · 我买在 ' + fmtNum(sr.it.buyPrice) + ' · 扣税到手 ' + fmtNum(sr.judge.netPer) + '（每件赚 ' + fmtNum(sr.judge.profitPer) + '）');
+          if (g.trade === true && g.tradeVerified === true) await guideSellOnce(sr).catch(function (e) { glogPush('err', 'GUIDE', '挂卖异常：' + String((e && e.message) || e)); });
         } else {
-          glogPush('info', 'GUIDE', '先不卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' G —— ' + sr.judge.why + '；留在仓库等你定夺');
+          glogPush('info', 'GUIDE', '先不卖：Q' + sr.it.q + ' 现价 ' + fmtNum(sr.cur.min) + ' —— ' + sr.judge.why + '；留在仓库等你定夺');
         }
       }
-      g.last = { ok: true, at: Date.now(), cid: cid, vatPct: vat, buy: buyRows.slice(0, 8), sell: sellRows.map(function (r) { return { item: r.it.item, q: r.it.q, cur: r.cur.min, ok: r.judge.ok, why: r.judge.why, price: r.judge.price, netPer: r.judge.netPer }; }), offersN: (offers || []).length, books: books.length, budget: guideBudget() };
+      g.last = {
+        ok: true, at: Date.now(), ownCid: ownCid, countries: order.length, scannedN: scanned.length,
+        scanned: scanned.slice(0, 20), skippedFx: skippedFx.slice(0, 10), offersN: offersTotal,
+        stat: stat,
+        buy: top.map(function (x) {
+          return { cid: x.cid, cname: x.cname, item: x.item, q: x.q, name: x.name, sup: x.sup,
+                   price: x.priceLocal, priceGold: x.priceGold, ref: x.refLocal, refGold: x.refLocal * x.fx,
+                   target: x.targetLocal, targetGold: x.targetLocal * x.fx,
+                   expProfit: x.expProfitLocal, expProfitGold: x.expProfitGold, dropPct: x.judge.dropPct, bargain: x.judge.bargain,
+                   own: x.own, travelGold: (x.travelGold == null ? null : x.travelGold), fx: x.fx, fxSuspect: x.fxSuspect };
+        }),
+        sell: sellRows.map(function (r3) { return { item: r3.it.item, q: r3.it.q, cid: r3.cid, cur: r3.cur.min, ok: r3.judge.ok, why: r3.judge.why, price: r3.judge.price, netPer: r3.judge.netPer }; }),
+        budget: guideBudget()
+      };
       glogPush('info', 'GUIDE', guideRoundSummary(g));
+      try { saveCfg(); } catch (e) { }
+      try { renderGuideSec(); } catch (e) { }
       return g.last;
     } catch (e) {
       g.last = { ok: false, code: 'E_GUIDE_SCAN_FAIL', note: String((e && e.message) || e), at: Date.now(), rows: [] };
@@ -6006,26 +6204,63 @@ function buildPurchaseRows(input) {
   }
   async function guideBuyOnce(row, vatPct, g) {
     var budget = guideBudget();
-    var maxN = Math.floor(budget / row.price);
-    if (maxN < 1) { glogPush('warn', 'GUIDE', '预算不足：' + fmtNum(budget) + ' G 买不起 ' + fmtNum(row.price) + ' G/件'); return { ok: false, code: 'E_GUIDE_BUDGET_SMALL' }; }
-    var n = Math.min(maxN, Math.max(1, Math.min(row.sup, 10)));
+    var priceGold = Number(row.priceGold != null ? row.priceGold : row.price);
+    if (!isFinite(priceGold) || priceGold <= 0) return { ok: false, code: 'E_GUIDE_PRICE_UNKNOWN' };
+    var maxN = Math.floor(budget / priceGold);
+    if (maxN < 1) { glogPush('warn', 'GUIDE', '预算不足：' + fmtNum(budget) + ' G 买不起 ' + fmtNum(priceGold) + ' G/件'); return { ok: false, code: 'E_GUIDE_BUDGET_SMALL' }; }
+    var n = Math.min(maxN, Math.max(1, Math.min(Number(row.sup) || 1, 10)));
+    var priceLocal = Number(row.priceLocal != null ? row.priceLocal : row.price);
+    // 不在本国就得先飞过去（倒货本来就是跑腿生意）；机票档位用导购自己那一行（与练级的机票设置无关）
+    if (row.own !== true && Number(row.cid) !== Number((state.snapshot && state.snapshot.countryId) || 18)) {
+      var tp = null;
+      try { tp = await travelPlanTo(row.cid); } catch (e) { tp = null; }
+      if (!tp || !tp.ok || !tp.region || !tp.region.id) { glogPush('warn', 'GUIDE', '飞不过去：' + ((tp && (tp.note || tp.code)) || '旅费算不出')); return { ok: false, code: 'E_GUIDE_TRAVEL_FAIL' }; }
+      var pick = null;
+      try { pick = await guidePickTicket(row.cid); } catch (e) { pick = null; }
+      if (!pick || !pick.ok) { glogPush('warn', 'GUIDE', '机票选不出：' + ((pick && (pick.why || pick.code)) || '')); return { ok: false, code: 'E_GUIDE_TICKET_FAIL' }; }
+      var btk = null;
+      try { btk = await guideBuyTicket(row.cid); } catch (e) { btk = null; }
+      if (!btk || !btk.ok) { glogPush('warn', 'GUIDE', '机票没买到，先不飞'); return { ok: false, code: 'E_GUIDE_TICKET_FAIL' }; }
+      var fly = null;
+      try { fly = await travelTo(tp.region.id, pick.q); } catch (e) { fly = { ok: false, note: String((e && e.message) || e) }; }
+      if (!fly || !fly.ok) { glogPush('warn', 'GUIDE', '飞行被拒：' + ((fly && (fly.code || fly.note)) || '')); return { ok: false, code: 'E_GUIDE_TRAVEL_REJECTED' }; }
+      glogPush('info', 'GUIDE', '已飞到 ' + (row.cname || ('国' + row.cid)) + '（Q' + pick.q + ' 机票，路费约 ' + fmtNum(pick.score) + ' G）');
+      try { await refreshLoc(); } catch (e) { }
+    }
+    // 本币不够就先换汇（只换这一单要花的）
+    try {
+      var wallet = await readWalletNow();
+      var curKey = String(row.curId != null ? row.curId : 17);
+      var needLocal = priceLocal * n;
+      var haveLocal = Number((wallet && wallet[curKey]) || 0);
+      if (haveLocal < needLocal) {
+        var fxr = await fxEnsureLocal(Number(curKey), needLocal - haveLocal).catch(function () { return { ok: false }; });
+        if (fxr && fxr.ok === false) glogPush('warn', 'GUIDE', '换汇没成：' + ((fxr.code || fxr.note) || ''));
+      }
+    } catch (e) { }
     // 买单要带 offerid（不带服务端回 400 BAD_BODY）；从这轮盘口里认那张最便宜的
     var off = null;
     try {
       var ofs = await guideOffers(row.cid);
       for (var i = 0; i < ofs.length; i++) {
         var o = ofs[i];
-        if (Number(o.item_id) === row.item && Number(o.quality) === row.q && Number(o.value) <= row.price + 1e-9 && String(o.seller && o.seller.id) !== String(state.accId)) { off = o; break; }
+        if (Number(o.item_id) === Number(row.item) && Number(o.quality) === Number(row.q) && Number(o.value) <= priceLocal + 1e-9 && String(o.seller && o.seller.id) !== String(state.accId)) { off = o; break; }
       }
     } catch (e) { }
-    if (!off) { glogPush('warn', 'GUIDE', '盘口变了：那张 ' + fmtNum(row.price) + ' G 的单没了，这轮不买'); return { ok: false, code: 'E_GUIDE_OFFER_GONE' }; }
-    glogPush('info', 'GUIDE', '买入：Q' + row.q + ' ' + (row.name || ('#' + row.item)) + ' × ' + n + ' @ ' + fmtNum(row.price) + ' G（共 ' + fmtNum(row.price * n) + ' G；目标卖价 ' + fmtNum(row.judge.target) + ' G，每件预计净赚 ' + fmtNum(row.judge.expProfit) + ' G）');
-    var r = await p2xBuy({ type: row.item, quality: row.q, rate: Number(off.value), amount: n, offerId: String(off.id), preBalance: null });
+    if (!off) { glogPush('warn', 'GUIDE', '盘口变了：那张 ' + fmtNum(priceLocal) + ' 的单没了，这轮不买'); return { ok: false, code: 'E_GUIDE_OFFER_GONE' }; }
+    glogPush('info', 'GUIDE', '买入：' + (row.cname || ('国' + row.cid)) + ' · Q' + row.q + ' ' + (row.name || ('#' + row.item)) + ' × ' + n + ' @ ' + fmtNum(off.value) + ' 本币（≈ ' + fmtNum(priceGold * n) + ' G；目标卖价 ' + fmtNum(Number(row.targetLocal != null ? row.targetLocal : row.judge.target)) + '，每件预计净赚 ' + fmtNum(row.expProfitGold != null ? row.expProfitGold : row.judge.expProfit) + ' G）');
+    // 导购是人按了才走：这一段临时放开 p2x.live（同 autoSupplyBuy 的写法，必须 try/finally 兜住）
+    var wasLive = !!(cfg.p2x && cfg.p2x.live);
+    if (cfg.p2x) cfg.p2x.live = true;
+    var r = null;
+    try {
+      r = await p2xBuy({ type: row.item, quality: row.q, rate: Number(off.value), amount: n, offerId: String(off.id), preBalance: null });
+    } finally { if (cfg.p2x) cfg.p2x.live = wasLive; }
     if (r && r.ok) {
-      guideSumAdd(g, { buyN: n, buyGold: row.price * n });
+      guideSumAdd(g, { buyN: n, buyGold: priceGold * n });
       g.stash = Array.isArray(g.stash) ? g.stash : [];
-      g.stash.push({ item: row.item, q: row.q, cid: row.cid, n: n, buyPrice: row.price, buyGold: row.price * n, at: Date.now() });
-      glogPush('ok', 'GUIDE', '买到了：Q' + row.q + ' × ' + n + '，成本 ' + fmtNum(row.price * n) + ' G');
+      g.stash.push({ item: row.item, q: row.q, cid: row.cid, n: n, name: row.name, buyPrice: Number(off.value), buyGold: priceGold * n, at: Date.now() });
+      glogPush('ok', 'GUIDE', '买到了：' + (row.cname || '') + ' Q' + row.q + ' × ' + n + '，成本 ' + fmtNum(priceGold * n) + ' G（' + fmtNum(Number(off.value) * n) + ' 本币）');
     } else {
       glogPush('warn', 'GUIDE', '买入没成：' + ((r && (r.code || r.reason)) || '未知原因'));
     }
@@ -6082,7 +6317,7 @@ function buildPurchaseRows(input) {
         + '% · 挂单≥' + num('minSupply', g.minSupply, 2.2, '挂单量门槛（流动性；不够就排后面）')
         + ' · 低于中位数' + num('buyBelowPct', g.buyBelowPct, 2.8, '现价比 30 天中位数低多少 % 才算便宜（均价会被虚高单拉高，只作参考）')
         + '% 才买 · 历史≥' + num('minDays', g.minDays, 2.0, '历史至少攒够几天才敢判')
-        + ' 天 · 每' + num('scanEverySec', g.scanEverySec, 3.2, '多久扫一次所在国盘口（秒）；0=只手动扫') + '秒扫</span></div>');
+        + ' 天 · 每' + num('scanEverySec', g.scanEverySec, 3.2, '多久扫一轮全球盘口（秒）；0=只手动扫') + ' 秒扫一轮全球（每轮 ' + GUIDE_SCAN_PER_TICK + ' 国，本国优先）</span></div>');
       // ② 倒货专用：仓库没票自动买
       rows.push('<div class="ecl-row"><span class="v">仓库没机票自动买</span><span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px">'
         + sw(g.autoBuyTicket === true, 'autoBuyTicket', '只服务倒货飞行；练级那套机票开关在设置里，互不影响')
@@ -6097,16 +6332,26 @@ function buildPurchaseRows(input) {
       rows.push('<div class="ecl-row"><span class="v" style="color:' + (g.master ? '#8ab4f8' : '#ffcf3d') + '">导购总开关</span>'
         + '<span class="v" style="margin-left:auto;display:flex;align-items:center;gap:6px"><span class="ecl-sub">开了就关练级/赚金币</span>'
         + sw(g.master === true, 'master', '导购与练级/赚金币互斥') + '</span></div>');
-      // 本轮结果（只在「所在国市场」里低买高卖；2026-12-08 用户口径：不做跨国套利）
+      // 本轮结果（2026-12-08 用户口径：导购扫**全球**；买卖各自在自己国家里成交，路费单独算）
       var last = g.last;
-      if (!last) rows.push('<div class="ecl-row"><span class="v ecl-sub">还没算过。点上面「算一次机会」——它读所在国实时盘口 + 本地 30 天历史价，自己判便宜还是贵。</span></div>');
+      if (!last) rows.push('<div class="ecl-row"><span class="v ecl-sub">还没算过。点上面「算一次机会」——它会轮着扫全球各国的实时盘口 + 各国自己的 30 天历史价，自己判便宜还是贵。</span></div>');
       else if (last.ok !== true) rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('算不出：' + (last.code || '') + ' ' + (last.note || '')) + '</span></div>');
       else {
-        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('国 ' + (last.cid == null ? '?' : last.cid) + ' · 盘口 ' + (last.offersN || 0) + ' 条 · 历史 ' + (last.books || 0) + ' 条 · VAT ' + (last.vatPct == null ? '读不到' : (fmtNum(last.vatPct) + '%')) + ' · ' + (last.at ? new Date(last.at).toTimeString().slice(0, 8) : '')) + '</span></div>');
-        (last.buy || []).slice(0, 4).forEach(function (r) {
-          rows.push('<div class="ecl-row"><span class="v ecl-sub" style="color:#8ab4f8">' + esc((r.judge.bargain ? '【超低价】' : '便宜：') + 'Q' + r.q + ' ' + (r.name || ('#' + r.item)) + ' 现价 ' + fmtNum(r.price) + ' G · 中位数 ' + fmtNum(r.judge.ref) + ' G（均价 ' + fmtNum(r.hist.avg) + ' 仅参考，低 ' + (Math.round(r.judge.dropPct * 10) / 10) + '%）· 目标 ' + fmtNum(r.judge.target) + ' G · 每件预计净赚 ' + fmtNum(r.judge.expProfit) + ' G') + '</span></div>');
+        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc('全球 ' + (last.countries || 0) + ' 国 · 这轮扫了 ' + (last.scannedN || 0) + ' 国 / ' + (last.offersN || 0) + ' 条挂单' + ((last.skippedFx && last.skippedFx.length) ? (' · 汇率可疑跳过 ' + last.skippedFx.length + ' 国') : '') + ' · ' + (last.at ? new Date(last.at).toTimeString().slice(0, 8) : '')) + '</span></div>');
+        (last.buy || []).slice(0, 5).forEach(function (r) {
+          rows.push('<div class="ecl-row"><span class="v ecl-sub" style="color:#8ab4f8">' + esc((r.bargain ? '【超低价】' : '便宜：') + r.cname + ' · Q' + r.q + ' ' + (r.name || ('#' + r.item)) + ' 现价 ' + fmtNum(r.priceGold) + ' G（本币 ' + fmtNum(r.price) + '）· 中位数 ' + fmtNum(r.refGold) + ' G（低 ' + (Math.round((r.dropPct || 0) * 10) / 10) + '%）· 目标 ' + fmtNum(r.targetGold) + ' G · 每件预计净赚 ' + fmtNum(r.expProfitGold) + ' G' + (r.own ? ' · 本国' : (r.travelGold == null ? ' · 路费算不出' : ' · 路费约 ' + fmtNum(r.travelGold) + ' G'))) + '</span></div>');
         });
-        if (!(last.buy || []).length) rows.push('<div class="ecl-row"><span class="v ecl-sub">现在没有便宜到值得买的货（要低于 30 天中位数 ' + esc(String(g.buyBelowPct || 25)) + '%，或跌破历史低位 p25）</span></div>');
+        if (!(last.buy || []).length) {
+          var st2 = last.stat || {};
+          var whyUi = '';
+          try {
+            var rk2 = Object.keys(st2.reasons || {}).sort(function (x, y) { return (st2.reasons[y] || 0) - (st2.reasons[x] || 0); }).slice(0, 2);
+            whyUi = rk2.map(function (k2) { return k2.replace(/#/g, '').trim() + '×' + st2.reasons[k2]; }).join('、');
+          } catch (e) { }
+          rows.push('<div class="ecl-row"><span class="v ecl-sub">全球这一轮没有便宜到值得买的货（要低于该国 30 天中位数 ' + esc(String(g.buyBelowPct || 25)) + '%，或跌破 p25）'
+            + (st2.rows ? ('｜' + st2.rows + ' 条货：有历史 ' + (st2.hist || 0) + ' 条、通过 ' + (st2.judged || 0) + ' 条' + (whyUi ? '（' + whyUi + '）' : '')) : '')
+            + '</span></div>');
+        }
         (last.sell || []).slice(0, 3).forEach(function (r) {
           rows.push('<div class="ecl-row"><span class="v ecl-sub" style="' + (r.ok ? 'color:#8ab4f8' : '') + '">' + esc('待卖：Q' + r.q + ' 现价 ' + fmtNum(r.cur) + ' G · ' + (r.ok ? ('挂 ' + fmtNum(r.price) + ' G，到手 ' + fmtNum(r.netPer) + ' G') : r.why)) + '</span></div>');
         });
@@ -9585,6 +9830,8 @@ function buildPurchaseRows(input) {
       '#ecl-auto-panel[data-view="main"] .ecl-bread,#ecl-auto-panel[data-view="main"] .ecl-procure,#ecl-auto-panel[data-view="main"] .ecl-steps,#ecl-auto-panel[data-view="main"] .ecl-p1,#ecl-auto-panel[data-view="main"] .ecl-p2,#ecl-auto-panel[data-view="main"] .ecl-p2x,#ecl-auto-panel[data-view="main"] .ecl-p3,#ecl-auto-panel[data-view="main"] .ecl-mods,#ecl-auto-panel[data-view="main"] .ecl-goldsec,#ecl-auto-panel[data-view="main"] .ecl-acts,#ecl-auto-panel[data-view="main"] .ecl-foot{display:none}',
       '#ecl-auto-panel[data-view="level"] .ecl-goldsec{display:none}',
       '#ecl-auto-panel[data-view="gold"] .ecl-ip,#ecl-auto-panel[data-view="gold"] .ecl-acct,#ecl-auto-panel[data-view="gold"] .ecl-bars,#ecl-auto-panel[data-view="gold"] .ecl-bread,#ecl-auto-panel[data-view="gold"] .ecl-procure,#ecl-auto-panel[data-view="gold"] .ecl-steps,#ecl-auto-panel[data-view="gold"] .ecl-p1,#ecl-auto-panel[data-view="gold"] .ecl-p2,#ecl-auto-panel[data-view="gold"] .ecl-p2x,#ecl-auto-panel[data-view="gold"] .ecl-p3,#ecl-auto-panel[data-view="gold"] .ecl-mods,#ecl-auto-panel[data-view="gold"] .ecl-acts,#ecl-auto-panel[data-view="gold"] .ecl-foot{display:none}',
+      // 2026-12-08 Human：导购页只放导购自己的东西 —— 练级/赚金币的区块（含设置表里的新手教程行）一律不显示
+      '#ecl-auto-panel[data-view="guide"] .ecl-ip,#ecl-auto-panel[data-view="guide"] .ecl-acct,#ecl-auto-panel[data-view="guide"] .ecl-bars,#ecl-auto-panel[data-view="guide"] .ecl-bread,#ecl-auto-panel[data-view="guide"] .ecl-procure,#ecl-auto-panel[data-view="guide"] .ecl-steps,#ecl-auto-panel[data-view="guide"] .ecl-p1,#ecl-auto-panel[data-view="guide"] .ecl-p2,#ecl-auto-panel[data-view="guide"] .ecl-p2x,#ecl-auto-panel[data-view="guide"] .ecl-p3,#ecl-auto-panel[data-view="guide"] .ecl-mods,#ecl-auto-panel[data-view="guide"] .ecl-acts,#ecl-auto-panel[data-view="guide"] .ecl-foot{display:none}',
       '#ecl-auto-panel .ecl-modebtn{padding:7px 12px;font-size:13px;border-radius:8px;color:#8ab4f8;border-color:#2f4d70;background:#16202c}',
       '#ecl-auto-panel .ecl-modebtn:hover{background:#1d2b3b}',
       '#ecl-auto-panel .ecl-modebtn.primary{border-color:#3c6ea5;background:#1b3350}',
