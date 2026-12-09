@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.24
+// @version      0.6.25
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.24';
+  var VERSION = '0.6.25';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -2455,7 +2455,11 @@ function buildPurchaseRows(input) {
       }
       else if (act === 'settingsToggle') {
         cfg.ui = cfg.ui || {};
-        cfg.ui.settingsOpen = !cfg.ui.settingsOpen;
+        var wantOpen = !cfg.ui.settingsOpen;
+        // 2026-12-09：设置页只属于练级层。从主界面/赚金币/导购点「设置」时，先切到练级层再展开，
+        //   否则 setmode 与其它层的隔离规则互相抵消，屏幕会一片空白。
+        if (wantOpen) cfg.ui.view = 'level';
+        cfg.ui.settingsOpen = wantOpen;
         cfg.ui.logView = false;
         saveCfg();
         // 2026-12-06：设置是第二层页面，根节点的 ecl-setmode 由 render() 统一重算，
@@ -5923,6 +5927,8 @@ function buildPurchaseRows(input) {
     // 进来就把视图切到子页；不写日志、不改任何开关
     cfg.ui = cfg.ui || {};
     cfg.ui.view = 'guide';
+    // 2026-12-09：设置层与导购子页互斥（并存会导致整块面板空白）
+    cfg.ui.settingsOpen = false;
     try { saveCfg(); } catch (e) { }
     try { render(); } catch (e) { }
     try { renderGuideSec(); } catch (e) { }
@@ -8057,6 +8063,17 @@ function buildPurchaseRows(input) {
     render();
   }
   function applyView() {
+    // 2026-12-09 Human：「展开后看不到任何东西」的根因——
+    //   设置层（ecl-setmode）只显示 .ecl-bread 一段，而 data-view=gold/guide 的隔离规则刚好把 .ecl-bread 也藏了；
+    //   两个开关同时成立 ⇒ 屏幕上一条都不剩。设置页只属于 main/level 这两层，进赚钱/导购子页时一律先退设置。
+    try {
+      var vv = getView();
+      if (vv !== 'level' && cfg.ui && cfg.ui.settingsOpen) {
+        // 设置页只存在于练级层（data-view=main/gold/guide 的隔离规则都会藏 .ecl-bread）
+        cfg.ui.settingsOpen = false;
+        try { saveCfg(); } catch (eSv) { }
+      }
+    } catch (eV) { }
     try { if (el.root) el.root.setAttribute('data-view', getView()); } catch (e) { }
     try { renderViewSw(); } catch (e) { }
     try { renderGoldSec(); } catch (e) { }
@@ -8271,7 +8288,10 @@ function buildPurchaseRows(input) {
       if (el.root) {
         if (cfg.ui && cfg.ui.logView) el.root.classList.add('ecl-logmode');
         else el.root.classList.remove('ecl-logmode');
-        if (cfg.ui && cfg.ui.settingsOpen) el.root.classList.add('ecl-setmode');
+        // 2026-12-09 Human：设置层只在「练级层」有效——main/gold/guide 的隔离规则都会把 .ecl-bread 一起隐藏，
+        //   两开关并存时整块面板空白（用户实测「展开后看不到任何东西」）。
+        var vNow = getView();
+        if (cfg.ui && cfg.ui.settingsOpen && vNow === 'level') el.root.classList.add('ecl-setmode');
         else el.root.classList.remove('ecl-setmode');
       }
       if (cfg.ui && cfg.ui.logView) renderLogPage();
@@ -12376,6 +12396,8 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     qtokens: { ticketOrder: parseTicketQs, ticketText: function () { return '[' + parseTicketQs().map(function (x) { return 'Q' + x; }).join(' → ') + ']'; }, bread: { plan: breadEatPlan, cands: breadCandidates, range: breadRange } },
     cfg: cfg,
     state: state,
+    // 2026-12-09：三层视图（main/level/gold/guide）的读写口——面板空屏类问题用它现场复现与复验
+    view: { get: getView, set: setView, apply: applyView, render: function () { render(); return getView(); } },
     keyFor: keyFor,
     sharedKey: sharedKey,
     readSpec: READ_SPEC,
