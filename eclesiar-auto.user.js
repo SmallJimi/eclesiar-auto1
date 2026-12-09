@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.23
+// @version      0.6.24
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.23';
+  var VERSION = '0.6.24';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -180,6 +180,7 @@
       // ── #84 真实训练：默认不写，预算与节流是闸门（与 src/p1-pace.json 的 live 块逐键相等）──
       liveWrites: TEST_BUILD,     // 实测版默认真写；发布版 TEST_BUILD=false 即 dry-run
       liveWriteBudget: 1,         // 硬上限：第 N+1 次尝试直接 E_WRITE_BUDGET_REACHED，不发请求
+      antibotAuto: true,          // 2026-12-09：撞 406 时先自动过 invisible hCaptcha 再继续（每轮最多 2 次；false = 等人点红条）
       throttleMinSpacingMs: 40,   // 相邻派发最小间距（#78：客户端调度器 minSpacingMs=40，脚本自备一份）
       throttleMaxInFlight: 3,     // 在途上限（客户端调度器是 6，脚本取更小的 3）
       maxConsecutiveFailures: 2,   // 连续失败自限（不照抄应用调度器的 4 次重试/600→8000）
@@ -4164,7 +4165,7 @@ function buildPurchaseRows(input) {
         var tv0 = await travelTo(originRegion, legQ0);
         out.steps.push({ step: 'travel-origin', region: originRegion, code: (tv0 && tv0.code) || null, ticket: (tv0 && tv0.ticket) });
         try { ticketInvCache = { at: 0, map: null }; } catch (e) { }
-        if (!tv0 || !tv0.ok) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = (tv0 && tv0.code) || ''; return out; }
+        if (!tv0 || !tv0.ok) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = tv0 ? (tv0.code + (tv0.note ? '（' + tv0.note + '）' : '')) : ''; return out; }
         await new Promise(function (res) { setTimeout(res, 1500); });
       } catch (e) { out.code = 'E_COURIER_TRAVEL_ORIGIN_FAIL'; out.note = String((e && e.message) || e); return out; }
     }
@@ -4214,7 +4215,7 @@ function buildPurchaseRows(input) {
         }
         var tv = await travelTo(destRegion, legQ1);
         out.steps.push({ step: 'travel', region: destRegion, code: (tv && tv.code) || null, ticket: (tv && tv.ticket) });
-        if (!tv || !tv.ok) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = (tv && tv.code) || ''; return out; }
+        if (!tv || !tv.ok) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = tv ? (tv.code + (tv.note ? '（' + tv.note + '）' : '')) : ''; return out; }
         await new Promise(function (res) { setTimeout(res, 1500); });
       } catch (e) { out.code = 'E_COURIER_TRAVEL_FAIL'; out.note = String((e && e.message) || e); return out; }
     }
@@ -5078,7 +5079,12 @@ function buildPurchaseRows(input) {
     var j = await resp.json().catch(function () { return null; });
     var okCode = Number(j && j.code) === 200;
     var d = (j && j.data) || {};
-    log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q + '（指定档）' : '自动挑库存里最好的一张') + '）' : '飞行被拒：' + ((j && j.description) || resp.status)));
+    // 2026-12-09 真机实测（账号 #65303）：体力只剩 19 时 POST /account/travel 回 400「你没有足够的能量。」，
+    //   以前一律折成 E_TRAVEL_REFUSED，面板上看着像「目的地不可去」，实际只是没体力 —— 必须分家。
+    var desc0 = String((j && j.description) || '');
+    var noEnergy = /能量|energy/i.test(desc0);
+    var noTicket = !noEnergy && /票|ticket/i.test(desc0);
+    log(okCode ? 'ok' : 'warn', 'TRAVEL', (okCode ? '已飞往 region ' + rid + '（票 ' + (q > 0 ? 'Q' + q + '（指定档）' : '自动挑库存里最好的一张') + '）' : '飞行被拒：' + (desc0 || resp.status)));
     if (okCode) {
       // 2026-12-06：到岸后必须先刷新「我在哪、当地用什么币」——换汇/买货都靠它，
       //   否则会拿出发国的币种去付目的地的账（Human 说的「到岸换汇」就是这个坑）。
@@ -5087,7 +5093,8 @@ function buildPurchaseRows(input) {
       try { log('info', 'TRAVEL', '到岸位置：' + (locInfo().regionName || '?') + '（国 ' + (locInfo().countryId == null ? '?' : locInfo().countryId) + '，币种 ' + locInfo().currencyId + '）'); } catch (e) { }
       scheduleRender();
     }
-    return { ok: okCode, code: okCode ? 'E_TRAVEL_OK' : 'E_TRAVEL_REFUSED', regionId: rid, ticket: q, energy: d.energy == null ? null : Number(d.energy), region: d.region || null, raw: j };
+    return { ok: okCode, code: okCode ? 'E_TRAVEL_OK' : (noEnergy ? 'E_TRAVEL_NO_ENERGY' : (noTicket ? 'E_TRAVEL_NO_TICKET' : 'E_TRAVEL_REFUSED')),
+      note: okCode ? '' : desc0, regionId: rid, ticket: q, energy: d.energy == null ? null : Number(d.energy), region: d.region || null, raw: j };
   }
 
   function xmHtml() {
@@ -8799,6 +8806,26 @@ function buildPurchaseRows(input) {
     if (n && !/^E_/.test(n)) return { why: n, fix: '按上面这句去处理（多半是补给或设置有冲突），改完点「开始」再来一轮' };
     return { why: '服务端返回了脚本没识别的错误' + (c ? '（' + c + '）' : ''), fix: '「日志 → 导出」把这轮的 txt 发我，我按代码定位' };
   }
+  // 2026-12-09 真机实测（账号 #65303）：练到第 37 次触发 406，脚本当时只能停下来等人点。
+  // 站点自己的 hCaptcha 就是 invisible 模式（登录页也是靠 hcaptcha.execute() 拿 token），
+  // 所以无人值守时没必要等人：先试一次自动过，成功就把这一轮的 406 抹掉继续跑到没有体力为止。
+  // 每轮最多 2 次（AUTO.heal406），仍然失败才退回「人工点红条」的老路径；要彻底关掉把 cfg.p1.antibotAuto 设 false。
+  async function autoAntibotHeal(tag) {
+    if (cfg.p1 && cfg.p1.antibotAuto === false) return { ok: false, code: 'E_ANTIBOT_AUTO_OFF' };
+    if ((AUTO.heal406 || 0) >= 2) return { ok: false, code: 'E_ANTIBOT_AUTO_CAP' };
+    AUTO.heal406 = (AUTO.heal406 || 0) + 1;
+    log('warn', 'AUTO', '触发 406（' + (tag || '') + '）：先试自动过验证（第 ' + AUTO.heal406 + '/2 次）…');
+    var ab = null;
+    try { ab = await antibotOpen(); } catch (e) { ab = { ok: false, code: 'E_ANTIBOT_ERR', note: (e && e.message) || '' }; }
+    if (ab && ab.ok) {
+      log('ok', 'AUTO', '自动过验证成功（' + (ab.code || 'E_HC_AUTO') + '）：继续跑，不用人点');
+      try { eclAlert406Clear(); } catch (e2) { }
+      return { ok: true, code: ab.code || 'E_HC_AUTO' };
+    }
+    log('warn', 'AUTO', '自动过验证没成功（' + ((ab && (ab.code || ab.note)) || 'unknown') + '）：退回人工点红条');
+    return ab || { ok: false, code: 'E_ANTIBOT_FAIL' };
+  }
+
   function autoStop(code, note) {
     AUTO.running = false;
     // 2026-12-06：跑完必须把快照置空再巡检一次，否则面板会一直显示开跑前的等级/体力/金币
@@ -9100,8 +9127,8 @@ function buildPurchaseRows(input) {
     if (!isFinite(cap) || Math.floor(cap) !== cap || cap < 1 || cap > 10) return { ok: false, buy: false, code: 'E_BREAD_BUY_FEEDBACK_CAP_INVALID', note: 'maxBuyFeedbackFailures 只许 1..10（当前 ' + bc.maxBuyFeedbackFailures + '）' };
     var streak = Number(ctx.failStreak);
     if (isFinite(streak) && streak >= cap) return { ok: false, buy: false, code: 'E_BREAD_BUY_GIVE_UP', note: '连续买失败已到上限 ' + cap + '，停手等人工' };
-    if (ctx.buyQStock === 0) return { ok: true, buy: false, code: 'E_BREAD_MARKET_NO_STOCK', note: '市场 Q' + q + ' 当前无货，停手不重试', nextProbe: '过一轮再读 POST /market/get/sell（type=ALL, quality=' + q + '），有货了再判' };
-    if (ctx.buyQStock == null) return { ok: true, buy: false, code: 'E_BREAD_MARKET_STOCK_UNKNOWN', note: '还没读到市场挂单，判不出有没有货', nextProbe: '先跑一次 POST /market/get/sell {type:ALL, quality:' + q + ', page:1, limit:100}' };
+    if (ctx.buyQStock === 0) return { ok: true, buy: false, code: 'E_BREAD_MARKET_NO_STOCK', note: '市场 Q' + q + ' 当前无货，停手不重试', nextProbe: '过一轮再读 POST /market/get（countryid=本国, type=food, quality=' + q + '），有货了再判' };
+    if (ctx.buyQStock == null) return { ok: true, buy: false, code: 'E_BREAD_MARKET_STOCK_UNKNOWN', note: '还没读到市场挂单，判不出有没有货', nextProbe: '读口是 POST /market/get（form countryid/type=food/quality/limit），不是 /market/get/sell' };
     var price = (ctx.offerPrice == null) ? null : Number(ctx.offerPrice);
     if (price == null || !isFinite(price)) return { ok: true, buy: false, code: 'E_BREAD_BUY_PRICE_UNKNOWN', note: '挂单单价没读到，不算总价', nextProbe: '读 offers[0].value 与 currency.id（黄金 wallet[1]、国家币 wallet[17]，分开判不折算）' };
     var w = ctx.walletKeys || {};
@@ -9132,14 +9159,94 @@ function buildPurchaseRows(input) {
     }
     var need = unit;
     if (have < need) return { ok: false, buy: false, code: 'E_BREAD_CURRENCY_SHORT', note: (curKey === 'local' ? '当地货币 ' : '黄金 ') + have + ' < 单价 ' + price + '，货币不足，停手不重试' };
-    // 走到这里说明「该买、有货、够钱」——但请求形状的 scope 取值域还没取证，故只出计划、不发请求
+    // 走到这里说明「该买、有货、够钱」——计划体交回调用方，真下单在 breadRestockOnce（2026-12-09 起已接通）
     return {
-      ok: true, buy: true, wouldBuy: true, blockedBy: 'E_BREAD_BUY_SCOPE_UNKNOWN',
+      ok: true, buy: true, wouldBuy: true,
       itemId: breadItemId(q), q: q, source: src, amount: 1,
       requestShape: { method: 'POST', path: '/market/buy', form: ['offerid', 'amount', 'scope'], idempotent: false },
-      note: '请求形状已取证（offerid/amount/scope，idempotent:!1 ⇒ 不可重试），但 scope 的取值域没从代码读出来，故本卡不发买请求',
-      nextProbe: '再从 jscache 里定位调用 /market/buy 处 scope 的来源与取值域；确认后补 buy 执行点（含大写响应字段 offerId）'
+      note: '该买、有货、够钱：交给 breadRestockOnce 真下单（scope=self，真机已验）'
     };
+  }
+  // 2026-12-09 真机取证（新号 #65303，Poland）：这条「面包没了自动买」原来**只有判据没有执行者**——
+  //   autoRefill 里把 ctx 的 buyQStock / offerPrice / walletKeys 全写死成 null，breadBuyPlan 因此恒回
+  //   E_BREAD_MARKET_STOCK_UNKNOWN；nextProbe 里指的 /market/get/sell 实测对本国 food 返回 total:0，
+  //   真正的读口是本文件里到处在用的 /market/get（POST，form countryid=…&type=food&quality=…&limit=…）。
+  //   现在补成真链路：读本国实时挂单 → breadBuyPlan 判（仍然完全听用户设置）→ /market/buy 下单。
+  function breadNeedCount(bars, bc) {
+    var q = breadBuyQs(bc)[0];
+    var per = breadEnergyOf(q);
+    var e = Number(bars && bars.energy), mx = Number(bars && bars.maxEnergy);
+    if (!isFinite(per) || per <= 0 || !isFinite(e) || !isFinite(mx) || mx <= e) return 1;
+    return Math.max(1, Math.ceil((mx - e) / per));
+  }
+  async function breadMarketRead(q) {
+    var cid = Number((state.snapshot && state.snapshot.countryId) || 18);
+    var itemId = breadItemId(q);
+    var d = await apiRead('/market/get', { method: 'POST', form: { countryid: String(cid), type: 'food', quality: String(q), limit: '200' } });
+    var offers = (d && d.data && Array.isArray(d.data.offers)) ? d.data.offers : [];
+    var stock = 0, best = null;
+    for (var i = 0; i < offers.length; i++) {
+      var o = offers[i] || {};
+      if (itemId != null && Number(o.item_id) !== Number(itemId)) continue;
+      if (String(o.quality) !== String(q)) continue;
+      var sup = Number(o.supply) || 0, val = Number(o.value);
+      if (sup <= 0 || !isFinite(val) || val <= 0) continue;
+      stock += sup;
+      if (!best || val < Number(best.value)) best = o;
+    }
+    return {
+      ok: true, countryId: cid, q: Number(q), itemId: itemId, stock: stock,
+      price: best ? Number(best.value) : null,
+      curId: (best && best.currency && best.currency.id != null) ? Number(best.currency.id) : 17,
+      offer: best, offerCount: offers.length
+    };
+  }
+  async function breadRestockOnce(bc, opt) {
+    opt = opt || {};
+    var q = breadBuyQs(bc)[0];
+    if (!isFinite(q) || Math.floor(q) !== q) return { ok: false, done: 0, code: 'E_BREAD_BUY_Q_INVALID' };
+    var mkt = null;
+    try { mkt = await breadMarketRead(q); } catch (eM) { return { ok: false, done: 0, code: 'E_BREAD_MARKET_READ_FAIL', note: String((eM && eM.message) || eM) }; }
+    var wallet = null;
+    try { wallet = await readWalletNow(); } catch (eW) { wallet = null; }
+    var wk = {
+      gold: wallet && isFinite(Number(wallet['1'])) ? Number(wallet['1']) : NaN,
+      local: wallet && isFinite(Number(wallet[String(mkt.curId)])) ? Number(wallet[String(mkt.curId)]) : NaN
+    };
+    var plan = breadBuyPlan(bc, { buyQStock: mkt.stock, offerPrice: mkt.price, walletKeys: wk, failStreak: AUTO.breadBuyFails || 0 });
+    if (!plan || !plan.wouldBuy) {
+      if (plan && plan.code && plan.code !== 'E_BREAD_BUY_SCOPE_UNKNOWN') {
+        log('warn', 'AUTO', '面包补货判据：' + plan.code + (plan.note ? '（' + plan.note + '）' : ''));
+      }
+      return { ok: false, done: 0, code: (plan && plan.code) || 'E_BREAD_BUY_NOT_NEEDED', plan: plan, mkt: mkt, wallet: wk };
+    }
+    // 买多少：补到体力上限所需份数（breadNeedCount），但**不能超过最便宜那张挂单自己的 supply**
+    //   ——/market/buy 是按 offerid 成交的，真机踩过：拿总 supply(7716) 当上限去买 10 份，
+    //   服务端回 DEPTH_INSUFFICIENT「≤0.243 的可成交件数 6 < 需要的 10」。
+    var capSupply = Number(mkt.offer && mkt.offer.supply) || 0;
+    if (capSupply <= 0) {
+      return { ok: false, done: 0, code: 'E_BREAD_MARKET_NO_OFFER_SUPPLY', plan: plan, mkt: mkt, note: '最便宜那张挂单 supply 为 0，没法照它下单' };
+    }
+    var n = Math.max(1, Math.min(Number(opt.need) || 1, capSupply, 10));
+    var costLocal = mkt.price * n;
+    var haveLocal = Number(wk.local);
+    if (!isFinite(haveLocal) || haveLocal < costLocal) {
+      var shortLocal = costLocal - (isFinite(haveLocal) ? haveLocal : 0);
+      try { await fxEnsureLocal(String(mkt.curId), shortLocal); } catch (eFx) {
+        log('warn', 'AUTO', '面包补货换汇没成：' + String((eFx && eFx.message) || eFx));
+      }
+    }
+    var r = await p2xBuy({ type: mkt.itemId, itemId: mkt.itemId, quality: q, rate: mkt.price, amount: n, offerId: String(mkt.offer.id), preBalance: null });
+    if (r && r.ok) {
+      AUTO.breadBuyFails = 0;
+      log('ok', 'AUTO', '面包补货：买了 Q' + q + ' ×' + n + '（单价 ' + fmtNum(mkt.price) + ' '
+        + (mkt.curId === 17 ? 'PLN' : '币种' + mkt.curId) + '，合计 ' + fmtNum(costLocal) + '；市场在售 ' + mkt.stock + ' 份）');
+      return { ok: true, done: n, code: 'E_BREAD_BUY_OK', plan: plan, mkt: mkt, buy: r };
+    }
+    AUTO.breadBuyFails = (Number(AUTO.breadBuyFails) || 0) + 1;
+    log('warn', 'AUTO', '面包补货没成：' + ((r && (r.code || r.reason)) || 'unknown')
+      + '（连续失败 ' + AUTO.breadBuyFails + '/' + (bc.maxBuyFeedbackFailures || 2) + '）');
+    return { ok: false, done: 0, code: 'E_BREAD_BUY_FAIL', plan: plan, mkt: mkt, buy: r };
   }
   // 捐后买 Q1：触发只许写成 breadQ1Count < breadDonateMinBread（Human「数量不一定是 0，也可能是 4」）
   function breadQ1Plan(bc, q1Count) {
@@ -9396,14 +9503,33 @@ function buildPurchaseRows(input) {
     //   交给主循环「先扫市场」的分支处理；医疗包关掉时更不能拿 E_MEDIC_OFF 当停手理由。
     var eatFailCode = candAll.ok ? (rangeTotal === 0 ? 'E_BREAD_EXHAUSTED' : null) : (candAll.code || 'E_BREAD_NO_EDIBLE_IN_RANGE');
 
-    // 面包耗尽（卡面⑤ 的三种停手之一）：区间内一份可吃的都没有、医疗包也没有 ⇒ 落记录 + 走买前判，然后停手
+    // 面包耗尽（卡面⑤ 的三种停手之一）：区间内一份可吃的都没有、医疗包也没有 ⇒ 先按用户设置去买，买到了就接着吃；
+    //   只有「买不了 / 买了也没到货」才停手。2026-12-09：原来这里把 ctx 写死成 null，判据恒 UNKNOWN、从不真买，
+    //   用户「明明有钱为什么不出去买」的根因就在这段（现在走 breadRestockOnce 的真链路）。
     if (eatOn && candAll.ok && rangeTotal === 0 && medicN <= 0) {
-      var buyP = breadBuyPlan(bc, { buyQStock: null, offerPrice: null, walletKeys: null, failStreak: AUTO.breadBuyFails || 0 });
-      log('warn', 'AUTO', '面包耗尽：区间 [' + candAll.lo + ',' + candAll.hi + '] 内 0 份可吃、医疗包 0（food_limit ' + bars.foodLimit + '/' + bars.foodLimitMax
-        + '、每日道具 ' + (isFinite(bars.itemLeft) ? bars.itemLeft : '?') + '/' + (isFinite(bars.itemMax) ? bars.itemMax : '?')
-        + '）→ ' + buyP.code + (buyP.note ? '（' + buyP.note + '）' : '')
-        + (buyP.nextProbe ? '；nextProbe：' + buyP.nextProbe : '') + '；本次未发任何写请求');
-      return { ok: false, code: 'E_BREAD_EXHAUSTED', itemsUseCalls: 0, buy: buyP, note: '面包耗尽：区间内 0 份、医疗包 0，已记录停手理由与买前判结论' };
+      var buyR = null;
+      if (bc.breadBuyWhenEmpty === true && bc.autoRestock !== false) {
+        try { buyR = await breadRestockOnce(bc, { need: breadNeedCount(bars, bc) }); }
+        catch (eB) { buyR = { ok: false, done: 0, code: 'E_BREAD_BUY_FAIL', note: String((eB && eB.message) || eB) }; }
+        if (buyR && buyR.done > 0) {
+          try { inv = await apiInventory(); } catch (eIv2) { }
+          candAll = breadCandidates(inv, bc);
+          rangeTotal = candAll.ok ? candAll.rangeTotal : 0;
+          log('info', 'AUTO', '面包补货后重读仓库：区间 [' + candAll.lo + ',' + candAll.hi + '] 内 ' + rangeTotal + ' 份可吃');
+        }
+      } else {
+        var buyP = breadBuyPlan(bc, { buyQStock: null, offerPrice: null, walletKeys: null, failStreak: AUTO.breadBuyFails || 0 });
+        buyR = { ok: false, done: 0, code: buyP.code, plan: buyP };
+      }
+      if (rangeTotal === 0) {
+        log('warn', 'AUTO', '面包耗尽：区间 [' + candAll.lo + ',' + candAll.hi + '] 内 0 份可吃、医疗包 0（food_limit ' + bars.foodLimit + '/' + bars.foodLimitMax
+          + '、每日道具 ' + (isFinite(bars.itemLeft) ? bars.itemLeft : '?') + '/' + (isFinite(bars.itemMax) ? bars.itemMax : '?')
+          + '）→ ' + ((buyR && buyR.code) || 'E_BREAD_BUY_UNKNOWN')
+          + ((buyR && buyR.plan && buyR.plan.note) ? '（' + buyR.plan.note + '）' : ((buyR && buyR.note) ? '（' + buyR.note + '）' : ''))
+          + (buyR && buyR.mkt && buyR.mkt.stock === 0 ? '（市场在售 0 份）' : '')
+          + (buyR && buyR.done > 0 ? '（已买到 ' + buyR.done + ' 份但仍判不进食）' : ''));
+        return { ok: false, code: 'E_BREAD_EXHAUSTED', itemsUseCalls: 0, buy: buyR, note: '面包耗尽：区间内 0 份、医疗包 0，已按设置尝试补货并留下结论' };
+      }
     }
     if ((q5n + q4n) <= 0 && medicN <= 0) {
       log('warn', 'AUTO', AUTO.SUPPLY_LOG + '（判据：food_limit ' + bars.foodLimit + '/' + bars.foodLimitMax
@@ -9537,6 +9663,9 @@ function buildPurchaseRows(input) {
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
     AUTO.writes = 0;         // 写请求计数每轮清零
     AUTO.donateRefillTried = false;
+    // 2026-12-09：自动过验证的计数每轮不清零（只在人点「开始」/autoToggle 时清零），
+    // 否则 406 → 自动过 → 再 406 会变成无限重试。
+    if (typeof AUTO.heal406 !== 'number') AUTO.heal406 = 0;
           AUTO.questActed = false; // 2026-12-06 战役动作：每轮最多做一次
     try {
       autoMark('login');
@@ -9707,6 +9836,15 @@ function buildPurchaseRows(input) {
               await autoSleep(AUTO.STEP_MS);
               continue;
             }
+            // 2026-12-09：训练写请求撞 406 时先自动过验证，过了就接着练（不打断本轮）。
+            if (code === 'E_ANTIBOT_406') {
+              var hb0 = await autoAntibotHeal('训练写入');
+              if (hb0 && hb0.ok) {
+                await autoSleep(AUTO.STEP_MS);
+                try { gu = await apiGetUser(); } catch (eHb0) { }
+                continue;
+              }
+            }
             return autoStop(code, (e && e.message) || '');
           }
           await autoSleep(AUTO.STEP_MS);
@@ -9853,7 +9991,16 @@ function buildPurchaseRows(input) {
       var ex = (cfg.ui && cfg.ui.autoExport === true) ? autoFinish() : { ok: false, code: 'E_EXPORT_OFF', note: '自动导出已关：要文件请点「日志 → 导出」' };
       return { ok: !stopped, code: stopped ? stopped.code : '', note: note, export: ex, quests: qr };
     } catch (e) {
-      return autoStop(autoErrorCode(e), (e && e.message) || String(e));
+      // 2026-12-09：主循环里别的位置撞 406（属性点回读、心跳、补货下单等）也先试自动过验证，过了重跑一轮。
+      var codeAll = autoErrorCode(e);
+      if (codeAll === 'E_ANTIBOT_406') {
+        var hb1 = await autoAntibotHeal('练级主循环');
+        if (hb1 && hb1.ok) {
+          await autoSleep(1600);
+          try { return await autoRunOnce(); } catch (eHb1) { }
+        }
+      }
+      return autoStop(codeAll, (e && e.message) || String(e));
     } finally {
       AUTO.running = false;
       if (AUTO._restoreP1 === false) { cfg.modules.p1 = false; saveCfg(); }
@@ -9936,6 +10083,8 @@ function buildPurchaseRows(input) {
       autoStop('E_STOPPED_BY_USER', '人工停止');
       return { ok: true, code: 'E_STOPPED_BY_USER' };
     }
+    // 2026-12-09：人点「开始」= 重新发牌，自动过验证的计数从 0 起（自动续跑不清零，避免风控反复弹时无限试）
+    AUTO.heal406 = 0;
     // 2026-12-06 Human：练级模式一启动，赚金币模式的开关自动关闭（两个模式二选一）
     try {
       if (!goldModeOn()) {
@@ -12255,7 +12404,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
     mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, buyTickets: courierBuyTickets, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne, q3Low: q3MarketLow },
-      antibot: { open: antibotOpen, post: antibotPost },
+      antibot: { open: antibotOpen, post: antibotPost, heal: autoAntibotHeal },
     alert: { ack: alertAckStop, on: eclAlert406, off: eclAlert406Clear },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew, weapons: warWeapons, pick: warPickWeapon, dm: WAR_WEAPON_DM, questPlan: warQuestPlan },
@@ -12275,7 +12424,7 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       closed: function (t) { return authGateClosed(t || state.token); },
       windowMs: function () { return cfg.authGateMs || 900000; }
     },
-    auto: { state: AUTO, run: autoRunOnce, toggle: autoToggle, refill: autoRefill, refillOnce: autoRefillOnce, beat: autoBeat, claim: autoClaimQuests, bars: autoBars, sess: autoSessionBearer, count: autoCountItem, finish: autoFinish, errorCode: autoErrorCode, trainSummary: autoTrainSummary, donation: autoDonationPlan, allocate: autoAllocateEndurance, allocSnapshot: autoAllocSnapshot, supply: { table: autoSupplyTable, count: autoSupplyCount, sources: AUTO.ENERGY_SOURCES } },
+    auto: { state: AUTO, run: autoRunOnce, toggle: autoToggle, refill: autoRefill, refillOnce: autoRefillOnce, breadRestock: breadRestockOnce, breadMarket: breadMarketRead, breadNeed: breadNeedCount, beat: autoBeat, claim: autoClaimQuests, bars: autoBars, sess: autoSessionBearer, count: autoCountItem, finish: autoFinish, errorCode: autoErrorCode, trainSummary: autoTrainSummary, donation: autoDonationPlan, allocate: autoAllocateEndurance, allocSnapshot: autoAllocSnapshot, supply: { table: autoSupplyTable, count: autoSupplyCount, sources: AUTO.ENERGY_SOURCES } },
     procure: { rows: buildPurchaseRows, sources: buildSourceRows, execRows: buildExecRows, exec: planExecutor, input: procureInput, gates: EXEC_GATES },
     supply: { compute: supplyBudgetCompute, plan: function () { return state.supply || null; }, eatOrder: eatOrderQs, price: marketMinPrice, buy: autoSupplyBuy },
     fx: { rateFor: fxRateFor, ensureLocal: fxEnsureLocal, cache: fxCache, ticketPct: TICKET_ENERGY_PCT },
