@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.52
+// @version      0.6.54
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.52';
+  var VERSION = '0.6.54';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -4441,7 +4441,21 @@ function buildPurchaseRows(input) {
     for (var q = 5; q >= 1; q--) {
       var mo = await xmMinOffer(countryId, 2, q);
       if (!mo.best || mo.best.value == null) continue;
-      var rate = await fxRateFor(mo.best.curId || curId);
+      var cur = mo.best.curId || curId;
+      // 2026-12-10 真机：原来只用 fxRateFor()（/market/coin/get + transaction=SELL）拿汇率，实测 RUB/PLN/IDR
+      //   在 SELL 侧经常没有挂单或被打成可疑 ⇒ rate=null ⇒ energyGold 恒 null ⇒ **所有档位的体力成本都算成 0**，
+      //   于是 Q1 票（40% 体力）看起来和 Q5 票一样便宜。这里改成走「真正花钱那条路」的 BUY 盘：
+      //   fxBookRows + fxBookCostOf 算「换到这块面包的本币要烧多少 G」，退不到才回退 fxRateFor。
+      var rate = null;
+      try {
+        var bk = await fxBookRows(cur);
+        if (bk && bk.rows && bk.rows.length) {
+          var cc = fxBookCostOf(bk.rows, Number(mo.best.value));
+          if (cc && cc.avgRate != null) rate = Number(cc.avgRate);
+          else if (bk.rows[0] && bk.rows[0].rate != null) rate = Number(bk.rows[0].rate);
+        }
+      } catch (e) { rate = null; }
+      if (rate == null) rate = await fxRateFor(cur);
       if (rate == null) continue;
       var perE = (Number(mo.best.value) * rate) / (10 * q);
       if (best == null || perE < best) { best = perE; bestQ = q; }
@@ -5403,7 +5417,7 @@ function buildPurchaseRows(input) {
         txt += ' · 实际飞要用 Q' + (r.realQ || '?') + ' 票，成本 ' + fmtNum(r.realCost) + ' G · 真实净值 ' + (r.realNet >= 0 ? '+' : '') + fmtNum(r.realNet) + ' G';
         txt += (r.realNet > 0.05 ? '（真能赚）' : (r.realNet > 0 ? '（只赚一点）' : '（真做就亏）'));
       }
-      if (r.worth && r.realNet != null && r.realNet <= 0) txt += ' · 结论：按口径值得做，但本地这个价买不到，真做会亏';
+      if (r.worthWhy) txt += ' · 结论：不做 —— ' + esc(String(r.worthWhy));
       else txt += r.worth ? ' · 结论：值得做' : ' · 结论：不做';
     }
     if (r.cargoTkQ) txt += ' · 货是 Q' + r.cargoTkQ + ' 机票，飞时避开这档';
@@ -5484,6 +5498,15 @@ function buildPurchaseRows(input) {
         // 2026-12-07 Human：判断值不值得做，用他指定的成本口径（全国 Q3 机票最低价 × 张数）。
         //   真实净值（本地实际能买到的票）另算一段如实显示，不上来就把单毙掉。
         var worth = costKnown && net != null && net > 0.05;
+        // 2026-12-10 真机：worth 用的是「全国 Q3 机票最低价」口径（体力按设计不进这个口径）。
+        //   但档位一开进 Q1/Q2（40%/30% 体力 ≈ 0.5 G/趟），口径净值会是正的、真实净值却是负的：
+        //   真机 #47958：pay 0.338 → 口径 net +0.086（worth=true），真实两段 Q1 成本 1.003 → realNet −0.665。
+        //   只按口径接单就是真亏钱，所以这里加一条「只堵不松」的安全闸：真实成本已知且真实净值 ≤ 0 一律不 worthy。
+        var worthWhy = null;
+        if (worth && realNet != null && realNet <= 0) {
+          worth = false;
+          worthWhy = '真实净值 ' + fmtNum(realNet) + ' G ≤ 0：两段实付票+耗能 ' + fmtNum(realCost) + ' G > 报酬 ' + fmtNum(pay) + ' G';
+        }
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
           tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: null,
           legN: legN, legDetail: legDetail, sameCountry: sameCountry, tkUnit: tkUnit, ticketCostGold: ticketCostGold,
@@ -5492,7 +5515,7 @@ function buildPurchaseRows(input) {
           originGold: (needFlyOrigin ? tkUnit : 0), destGold: (needFlyDest ? tkUnit : 0), destQ: 3, destStock: false, dbgOriginId: originId, dbgDestId: destId, dbgHereId: hereId, dbgNeedFly: needFly, haveGrantQ: haveGrantQ, cheapQ: cheapQ,
           ourTripGold: ourTrip, tripErr: tripErr, costKnown: costKnown, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
           destId: destId, destName: (m.destination && m.destination.name) || '',
-          itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: worth });
+          itemId: itemId, itemQ: itemQ, qty: qty, net: net, worth: worth, worthWhy: worthWhy });
       }
       var stD = (st && (st.data || st)) || {};
       var lim = (d && d.limits) || {};
