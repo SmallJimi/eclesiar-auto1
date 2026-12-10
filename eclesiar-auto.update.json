@@ -1,10 +1,10 @@
 {
-  "version": "0.6.55",
+  "version": "0.6.56",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 863362,
-  "sha256": "fee5be9c5a386734bcb34a73ccf1f96cd57afc379ef9bc4e09530e29d2faae11",
-  "publishedAt": "2026-12-10T07:55:28.582Z",
-  "notes": "体力折算修好（SELL 侧拿不到汇率 ⇒ energyGold 恒 0、Q1 的 40% 体力被当免费）+ worth 两道安全闸：真实净值为负 / 体力不够走完都不接，且体力闸卡在接单之前"
+  "bytes": 863833,
+  "sha256": "37e85878943122958871507154ce94a125b8c31a4b20d81475601259dadee6d4",
+  "publishedAt": "2026-12-10T08:42:19.411Z",
+  "notes": "买票不再把人挪出快递出发国（noFly）：为了一单快递「飞最便宜国买票」会让 /courier/accept 必然失败（真机 #48255 实测 E_COURIER_ACCEPT_FAIL），现在快递路径一律人在哪就在哪买；跨市场搬货不受影响"
 }
