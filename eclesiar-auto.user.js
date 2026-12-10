@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.25
+// @version      0.6.50
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.25';
+  var VERSION = '0.6.50';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -160,7 +160,7 @@
   //   TEST_BUILD = true  ：面板上所有用户可点的开关默认打开，只管测试用
   //   TEST_BUILD = false ：所有开关默认关闭，**发布版必须是这一档**
   //   发布检查：TEST_BUILD 仍为 true 时不许发布（precheck 会拦）
-  var TEST_BUILD = true;
+  var TEST_BUILD = false;
   var DEFAULTS = {
     master: true,                 // 总开关
     modules: { p0: true, p1: TEST_BUILD, p2: TEST_BUILD, p3: false },
@@ -990,6 +990,7 @@
 
     if (code === 200) {
       net.streak = 0; net.nextAt = 0;
+      net.lastOkAt = Date.now();   // 2026-12-09：判「网有没有断」只看这个——30s 内还有接口成功过，就不是断网
       if (json && json.data && typeof json.data === 'object' && json.data.bearer) {
         absorbAuth(/^Bearer\s/i.test(json.data.bearer) ? json.data.bearer : 'Bearer ' + json.data.bearer);
       }
@@ -1009,7 +1010,9 @@
       var p429 = backoffPlan(429, net.streak, ra);
       net.streak = p429.streak; net.nextAt = Date.now() + p429.waitMs;
       log('warn', '网络', path + ' 返回 429，退避 ' + Math.round(p429.waitMs / 1000) + 's' + (ra ? '（Retry-After ' + ra + 's）' : ''));
-      throw new Error('429 限流，退避中');
+      var e429 = new Error('429 限流，退避中');
+      e429.statusCode = status; e429.apiCode = code;
+      throw e429;
     }
     if (code === 401 || code === 403) {
       var lostTok = state.token; /* #134：只用来算内存指纹，不进日志、不落盘 */
@@ -1026,7 +1029,10 @@
       var p5 = backoffPlan('5xx', net.streak, parseRetryAfter(resp));
       net.streak = p5.streak; net.nextAt = Date.now() + p5.waitMs;
       log('warn', '网络', path + ' 返回 ' + code + '，退避 ' + Math.round(p5.waitMs / 1000) + 's');
-      throw new Error('服务端错误 ' + code);
+      // 2026-12-09：不带 code 的话 autoErrorCode 只看到 sc=0，5xx 会被说成「网络断了」——挂上真码。
+      var e5 = new Error('服务端错误 ' + code);
+      e5.statusCode = status; e5.apiCode = code;
+      throw e5;
     }
 
     // 其它 4xx：不重试，直接把服务端的 description 抛回去
@@ -1276,6 +1282,14 @@
       snap.food = num(bars.food_limit, null);
       snap.maxFood = num(bars.max_food_limit, null);
       snap.unspent = num((u.attributes || {}).unspent_points, null);
+      // 2026-12-09 2 号实测：快照里从来没有国家字段，于是所有 `state.snapshot.countryId || 18` 都静默退回波兰(18)，
+      //   /jobs/accept 因此被判「与招聘的公司不在同一国家」。这里把 getuser 的 region/nationality/market_country 落进快照。
+      snap.nationality = (u.nationality && u.nationality.id != null) ? Number(u.nationality.id) : null;
+      snap.countryId = (u.region && u.region.country && u.region.country.id != null) ? Number(u.region.country.id) : (snap.nationality || null);
+      snap.country = (u.region && u.region.country) ? u.region.country : (u.nationality || null);
+      snap.marketCountry = (u.market_country && u.market_country.id != null) ? Number(u.market_country.id) : null;
+      if (u.region && u.region.id != null) state.region = u.region;
+      snap.sources.country = '接口 /account/getuser → region.country.id / nationality.id / market_country.id';
       snap.wallet = Object.keys(u.wallet || {}).map(function (id) {
         return { id: id, name: (u.region && u.region.country && u.region.country.currency && String(u.region.country.currency.id) === String(id)) ? u.region.country.currency.name : (CURRENCY_FALLBACK[id] || ('#' + id)), value: num(u.wallet[id], 0) };
       });
@@ -3092,11 +3106,233 @@ function buildPurchaseRows(input) {
   //   反面教训：曾按高亮框几何中点 elementsFromPoint 取命中元素，点到了战绩账本里的「3 Guest-1ACA97CE」→ 跳别人主页、教程回退。
   var TUT_CARD_WORDS = /^(明白了|稍后|继续|下一步|知道了|确认|好的|开始|进入|完成)/;
   var TUT_ACT_WORDS = /^(训练|战斗|工作|市场|仓库|快递任务|接受任务|加入战斗|前往|战役|新手战场|食物|吃|聊天|消息|数值战斗|区域|更多|More)/;
+  // 2026-12-10 真机（新号 65472）：教程的指令大多长成「打开快捷栏中的「X」」/「点击「X」」。
+  //   act  = 模块页里的真动作 anchor（人已经在模块页时点它才算干活）
+  //   quick = 快捷栏上的入口 anchor（人在别处时靠它跳过去）
+  //   只收实测见过 anchor 的模块；表里没有的模块继续走 pulse/文字白名单兜底。
+  var TUT_MODS = [
+    { name: '训练', act: 'train-action', quick: 'quick-train' },
+    { name: '工作', act: 'work-action', quick: 'quick-work' },
+    { name: '战斗', act: 'war-fight', quick: 'quick-fight' },
+    { name: '战役', act: null, quick: 'campaign-open' },
+    { name: '市场', act: null, quick: 'markets-open' },
+    { name: '聊天', act: 'chat-panel', quick: 'chat-open' }
+  ];
+  // 只认「带引号的整词指令」：卡片里还有「点击「战斗」右侧的食物按钮」这种句子，
+  // 朴素的 /训练|工作|战斗/ 会把「吃一餐」那一步错点成开战，所以引号后面必须紧跟句末标点/空白/分隔符。
+  function tutModInstruction(txt) {
+    var s = String(txt || '');
+    for (var i = 0; i < TUT_MODS.length; i++) {
+      var m = TUT_MODS[i];
+      try {
+        var re = new RegExp('「' + m.name + '」(?:[。！!？?]|$|\\s|｜|\\|)');
+        if (re.test(s)) return m;
+      } catch (e) { }
+    }
+    return null;
+  }
 
   function tutVisible(el) {
     if (!el || !el.getBoundingClientRect) return false;
     var r = el.getBoundingClientRect();
     return r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < window.innerHeight + 8;
+  }
+
+  // 2026-12-09：教程卡住时最缺的是「当时页面上到底压着什么」——把可见浮层连按钮文字一起记下来，
+  // 这样用户把日志截一段给我，就能直接定位是哪层挡住了点击，而不是靠猜。
+  var TUT_TRACE = [];
+  function tutTrace(rec) {
+    try {
+      TUT_TRACE.push(rec);
+      if (TUT_TRACE.length > 60) TUT_TRACE.shift();
+      // 2026-12-09 真机诊断：战场页一旦被拖死（渲染进程 6 核 + 2.8GB），CDP 就整个读不出来了，
+      // 内存里的 trace 也跟着一起消失。所以每写一条同时落 localStorage，重启后还能把「崩前最后几步」读回来。
+      try {
+        var dk = 'ecl:tut:traceDump';
+        var old = [];
+        try { old = JSON.parse(localStorage.getItem(dk) || '[]') || []; } catch (e2) { old = []; }
+        old.push({ t: Math.round(Date.now() / 1000) % 100000, r: rec });
+        if (old.length > 40) old = old.slice(-40);
+        localStorage.setItem(dk, JSON.stringify(old));
+      } catch (e3) { }
+    } catch (e) { }
+  }
+  function tutOverlays() {
+    var out = [];
+    try {
+      var all = [].slice.call(document.querySelectorAll('div.fixed, [class*=backdrop], [role=dialog]'));
+      for (var i = 0; i < all.length && out.length < 6; i++) {
+        var e = all[i];
+        if (!tutVisible(e)) continue;
+        if (el.root && el.root.contains(e)) continue;
+        var cls = String(e.className || '').replace(/\s+/g, ' ').slice(0, 46);
+        var bts = [].slice.call(e.querySelectorAll('button')).filter(tutVisible).map(function (b) {
+          return String(b.innerText || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').slice(0, 14);
+        }).slice(0, 4);
+        out.push({ tag: e.tagName, cls: cls, role: e.getAttribute('role') || '', btns: bts });
+      }
+    } catch (e) { out.push({ err: String(e && e.message) }); }
+    return out;
+  }
+  // 「关闭此窗口」这一步的可点候选：①遮罩层 ②浮层里的关闭按钮 ③Esc
+  function tutCloseCandidates() {
+    var cands = [];
+    // 2026-12-09 真机第二轮：第 2 步「关闭此窗口」时，教程脉冲圈住的是弹窗右上角那颗没有文字、没有 aria-label 的
+    // 关闭按钮（class 是 p-2 rounded-lg transition-colors hover:bg-amber-950/40，anchor 是 modal-close）。
+    // 原实现只认「浮层容器里的 button + 文字/aria 命中 关闭|close|✕|×」，于是候选数 = 0（trace 里 E_TUT_CLOSE_BTN tried:0），
+    // 一路退到 Esc 又不推进，step 2 原地卡死。这里补两路：一、直接用教程脉冲圈住的 anchor；二、全文档扫关闭样式的控件。
+    try {
+      var pa = tutPulseAnchor();
+      if (pa && pa.getAttribute) {
+        var panchor = String(pa.getAttribute('data-onboarding-anchor') || '');
+        if (/close|dismiss|modal-close/i.test(panchor) && tutVisible(pa)) {
+          cands.push({ kind: 'closeBtn', el: pa, src: 'pulse:' + panchor });
+        }
+      }
+    } catch (e) { }
+    try {
+      var allb = [].slice.call(document.querySelectorAll('button, [role=button], a'));
+      for (var k = 0; k < allb.length; k++) {
+        var x = allb[k];
+        if (!tutVisible(x)) continue;
+        if (el.root && el.root.contains(x)) continue;
+        if (x.closest && x.closest('.onboarding-tour-card')) continue;
+        var w = String(x.innerText || '') + ' ' + String(x.getAttribute('aria-label') || '') + ' '
+          + String(x.getAttribute('title') || '') + ' ' + String(x.getAttribute('data-onboarding-anchor') || '');
+        if (!/关闭|close|dismiss|✕|×|modal-close/i.test(w)) continue;
+        // 2026-12-10 真机（新号 65472）：这里的匹配串原来还带 className，于是「页面别处那颗没有文字、class 里带 modal-close
+        //   的关闭按钮」在本步（卡片本身没有关闭控件）被当成候选 0 —— 点它什么也不会发生，tried 永远停在 0，
+        //   真正的翻页候选（信使立绘）永远轮不到。判据收紧两条：
+        //   ① 只认文字 / aria-label / title / data-onboarding-anchor，不认 className（真·脉冲关闭按钮走上面那一路）；
+        //   ② 命中点必须真的被这颗元素接收（elementFromPoint 落点 = 自己或后代），挡掉被浮层压住的残影按钮。
+        var cx = 0, cy = 0;
+        try { var rr = x.getBoundingClientRect(); cx = Math.round(rr.left + rr.width / 2); cy = Math.round(rr.top + rr.height / 2); } catch (e) { }
+        try {
+          var hit = document.elementFromPoint(cx, cy);
+          if (hit && !(hit === x || (x.contains && x.contains(hit))) && !(hit.contains && hit.contains(x))) continue;
+        } catch (e) { }
+        cands.push({ kind: 'closeBtn', el: x, src: 'scan' });
+        if (cands.length >= 4) break;
+      }
+    } catch (e) { }
+    try {
+      var backdrops = [].slice.call(document.querySelectorAll('div.fixed.inset-0')).filter(function (e) {
+        var c = String(e.className || '');
+        if (!/bg-black|backdrop-blur/i.test(c)) return false;
+        if (/onboarding-tour/i.test(c)) return false;
+        return tutVisible(e);
+      });
+      var bd = backdrops[backdrops.length - 1];
+      if (bd) cands.push({ kind: 'backdrop', el: bd });
+      var ovs = [].slice.call(document.querySelectorAll('[role=dialog], div.fixed')).filter(function (e) {
+        if (el.root && el.root.contains(e)) return false;
+        if (/onboarding-tour/i.test(String(e.className || ''))) return false;
+        return tutVisible(e);
+      });
+      for (var i = 0; i < ovs.length; i++) {
+        var bs = [].slice.call(ovs[i].querySelectorAll('button')).filter(function (b) {
+          if (!tutVisible(b)) return false;
+          var w = String(b.innerText || '') + ' ' + String(b.getAttribute('aria-label') || '') + ' ' + String(b.getAttribute('title') || '');
+          return /关闭|close|✕|×|确定|好的|知道了/i.test(w);
+        });
+        if (bs.length) { cands.push({ kind: 'closeBtn', el: bs[0] }); break; }
+      }
+    } catch (e) { cands.push({ kind: 'err', note: String(e && e.message) }); }
+    // 2026-12-10 真机（新号 65472，站点当日构建）：第 1 步的「急件」不是一个能关闭的弹窗，而是一封**可翻页的信**：
+    //   卡片（.onboarding-tour-card）上只有「跳过教程」一颗按钮，无关闭控件、无半透明遮罩；Esc（真键 + 合成键）都不推进。
+    //   真正的推进方式是**点信上的信使立绘**（.onboarding-tour-character-image）翻到下一页 —— 实测合成指针事件即可翻页，
+    //   而点卡片底部那行提示文字（「关闭此窗口以继续」）不推进（两者只差几十像素，别写错落点）。
+    //   原候选表在这张卡上全空 ⇒ 一路退到 Esc ⇒ 原地打转（trace 连续 E_TUT_CLOSE_BTN tried:0，step 永远停 1）。
+    //   排在最前（真实关闭控件之后、Esc 之前）：本步没有关闭控件，所以它实际是这条卡上的第 1 个候选。
+    try {
+      var brEl = document.querySelector('.onboarding-tour-character-image')
+        || document.querySelector('.onboarding-tour-character-orbit')
+        || document.querySelector('.onboarding-tour-card');
+      if (brEl && tutVisible(brEl)) cands.push({ kind: 'briefing', el: brEl, src: 'letter' });
+    } catch (e) { }
+    cands.push({ kind: 'esc' });
+    return cands;
+  }
+
+  // 2026-12-09 真机发现：战场右边那个「食物」按钮点下去不是直接吃，而是先弹一个
+  // 「使用1份Q1食物恢复+10体力? 确认 / 取消」的小窗。教程第 7 步要的就是「吃一餐」，
+  // 脚本只点外面那个按钮、不点「确认」，于是原地打转 —— 这就是「教程总是卡住」的主因之一。
+  function tutConfirmBtn() {
+    // 2026-12-09 真机修正：这个「使用1份Q1食物恢复+10体力? 确认/取消」的小窗并不挂在
+    // [role=dialog] / div.fixed 上（实测它在普通容器里），所以按容器找永远找不到。
+    // 改成全文档扫可见按钮：先精确匹配「确认/确定」的，再退到包含匹配，取最后出现的那个（通常最上层）。
+    try {
+      var bs = [].slice.call(document.querySelectorAll('button, [role=button], [role=menuitem]'));
+      var exact = [], loose = [];
+      for (var i = 0; i < bs.length; i++) {
+        var b = bs[i];
+        if (el.root && el.root.contains(b)) continue;
+        var anc = b, bad = false;
+        for (var d = 0; d < 4 && anc; d++) {
+          if (/onboarding-tour/i.test(String(anc.className || ''))) { bad = true; break; }
+          anc = anc.parentElement;
+        }
+        if (bad) continue;
+        if (!tutVisible(b)) continue;
+        var w = (String(b.innerText || '') + ' ' + String(b.getAttribute('aria-label') || '') + ' ' + String(b.getAttribute('title') || '')).replace(/\s+/g, ' ').trim();
+        if (!w) continue;
+        if (/取消|Cancel|关闭|close|跳过|skip/i.test(w)) continue;
+        if (/^(确认|確定|确定|Confirm|OK|是的)$/i.test(w)) exact.push(b);
+        else if (/确认|確定|确定|Confirm/i.test(w)) loose.push(b);
+      }
+      if (exact.length) return exact[exact.length - 1];
+      if (loose.length) return loose[loose.length - 1];
+    } catch (e) { }
+    return null;
+  }
+  // 点完主目标后等一下：站点很多动作是「先弹确认框再执行」，返回确认按钮的文字方便记日志
+  async function tutConfirmAfterClick() {
+    for (var k = 0; k < 3; k++) {
+      await new Promise(function (x) { setTimeout(x, 700 + k * 500); });
+      var b = tutConfirmBtn();
+      if (!b) continue;
+      var what = String(b.innerText || b.getAttribute('aria-label') || '确认').replace(/\s+/g, ' ').trim();
+      tutRealClick(b);
+      await new Promise(function (x) { setTimeout(x, 600); });
+      var again = tutConfirmBtn();
+      if (again) tutRealClick(again);
+      tutTrace({ code: 'E_TUT_CONFIRM', what: what, at: Date.now() });
+      return what;
+    }
+    return null;
+  }
+
+  // 2026-12-09 真机第二个主因：教程有几步必须翻页（进战场 / 回 dashboard），
+  // 页面一换文档，正在跑的 tutAuto 循环就随旧文档一起没了 ⇒ 停在那一步不动。
+  // 这里用一个 localStorage 标记：开跑时打标，做完/判死时清标；boot 时若还有标且教程仍在，就续跑。
+  function tutAutoFlagGet() { try { return rawGet(keyFor('tut:auto')) || null; } catch (e) { return null; } }
+  function tutAutoFlagSet(rec) { try { rawSet(keyFor('tut:auto'), rec); } catch (e) { } }
+  function tutAutoFlagClear() { try { rawDel(keyFor('tut:auto')); } catch (e) { } }
+  function tutAutoMark(step, acts, tag) {
+    try {
+      var old = tutAutoFlagGet() || {};
+      tutAutoFlagSet({ on: true, at: Date.now(), rounds: old.rounds || 0, step: step, acts: (acts || []).slice(-8), tag: tag || '' });
+    } catch (e) { }
+  }
+  function tutAutoKick() {
+    var f = tutAutoFlagGet();
+    if (!f || !f.on) return;
+    var ti = null;
+    try { ti = tutInfo(); } catch (e) { ti = null; }
+    if (!ti || !ti.on) { tutAutoFlagClear(); log('info', '教程', '教程已经不在页面上了：清掉续跑标记'); return; }
+    var rounds = Number(f.rounds || 0) + 1;
+    if (rounds > 10) {
+      tutAutoFlagClear();
+      log('warn', '教程', '教程续跑已到 10 轮上限，先停：请人工看一眼（上次停在第 ' + f.step + ' 步）');
+      AUTO.tutLast = { code: 'E_TUT_RESUME_LIMIT', step: ti.step, rounds: rounds, at: Date.now() };
+      return;
+    }
+    tutAutoFlagSet({ on: true, at: Date.now(), rounds: rounds, step: ti.step });
+    log('info', '教程', '教程跨页续跑（第 ' + rounds + ' 轮）：新页面上教程在第 ' + ti.step + '/' + ti.total + ' 步，上次停在第 ' + (f.step == null ? '?' : f.step) + ' 步');
+    setTimeout(function () {
+      if (AUTO.tutRunning) return;
+      tutAuto(24).catch(function (e) { log('warn', '教程', '续跑失败：' + String((e && e.message) || e)); });
+    }, 2600);
   }
 
   // React 只认真实输入序列；单纯 el.click() 对很多自绘按钮无效（实测）。
@@ -3107,6 +3343,34 @@ function buildPurchaseRows(input) {
     if (!el) return false;
     var r = el.getBoundingClientRect();
     var cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
+    // 2026-12-10 真机（新号 65472）：脚本自己的面板默认停右上角，正好把游戏弹窗右上角那颗
+    //   aria-label="Close modal" 压住 —— elementFromPoint(按钮中心) 返回的是面板里的 DIV.ecl-body，
+    //   合成事件照样发在按钮上，但真实落点属于面板，站点收不到点击 ⇒ 「训练中心」弹窗关不掉、
+    //   教程第 1 步永远卡在 E_TUT_CLOSE_BTN 上打转（实测把面板 display:none 后同一个坐标
+    //   一 CDP 真点就关窗并翻页，反证成立）。修法：点之前先算落点，落点既不是自己也不是自己的
+    //   祖先/后代、而属于本脚本面板时，把面板临时收起（display:none），点完 350ms 再恢复 ——
+    //   脚本永远不该挡住自己要点的目标。
+    var panelRoot = null;
+    try {
+      var hit0 = document.elementFromPoint(cx, cy);
+      if (hit0 && !(hit0 === el || (el.contains && el.contains(hit0)) || (hit0.contains && hit0.contains(el)))) {
+        var pr = document.getElementById('ecl-auto-panel');
+        if (pr && pr.contains(hit0)) panelRoot = pr;
+      }
+    } catch (e) { panelRoot = null; }
+    var restorePanel = null;
+    if (panelRoot) {
+      try {
+        var prevDisp = panelRoot.style.display;
+        panelRoot.style.display = 'none';
+        restorePanel = function () { try { panelRoot.style.display = prevDisp || ''; } catch (e) { } };
+        var now = Date.now();
+        if (!AUTO.panelDodgeLogged || now - AUTO.panelDodgeLogged > 5000) {
+          AUTO.panelDodgeLogged = now;
+          log('info', '教程', '目标被本脚本面板挡住，已临时收起面板再点（落点 ' + cx + ',' + cy + '）');
+        }
+      } catch (e) { restorePanel = null; }
+    }
     var opt = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, view: window };
     var pOpt = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, view: window, pointerId: 1, pointerType: 'mouse', isPrimary: true };
     try {
@@ -3127,6 +3391,7 @@ function buildPurchaseRows(input) {
       el.dispatchEvent(new MouseEvent('click', opt));
     } catch (e) { }
     try { el.focus(); } catch (e) { }
+    if (restorePanel) setTimeout(restorePanel, 350);
     return true;
   }
 
@@ -3152,23 +3417,80 @@ function buildPurchaseRows(input) {
     return near || (t && tutVisible(t) ? t : null);
   }
 
-  async function tutAutoStep() {
+  // 2026-12-10 真机（新号 65472，第 7 步「吃一餐」）：pulse 圈住的是整颗「食物 Q1 +10」芯片（DIV，105x38），
+  //   而真正吃下去的接收者是它内部那颗 SPAN[data-onboarding-anchor="war-food-eat"]（69x38、z-[1]、无文字）——
+  //   把合成事件派发在外层芯片上，React 挂在子元素上的处理器收不到：连点十几下都没弹出「确认/取消」小窗，
+  //   auto 跑满 10 步后以 E_TUT_STUCK 卡在第 7 步（人工用真鼠标点同一个区域，小窗立刻弹出）。
+  //   所以点击目标要往下钻：优先 deepest anchor 子元素 → 再退到 elementFromPoint 命中的最深处，
+  //   但**必须仍落在 anchor 子树内**（当年「按高亮框中点取命中元素」曾点进战绩账本、跳到别人主页、教程回退，
+  //   那个坑就是没限定在子树里）。
+  function tutClickTarget(anchorEl) {
+    if (!anchorEl || !anchorEl.getBoundingClientRect) return anchorEl;
+    try {
+      var best = null;
+      var subs = [].slice.call(anchorEl.querySelectorAll('[data-onboarding-anchor]'));
+      for (var i = 0; i < subs.length; i++) {
+        var s = subs[i];
+        var sr = s.getBoundingClientRect();
+        if (sr.width < 6 || sr.height < 6) continue;
+        if (!tutVisible(s)) continue;
+        best = s;   // 取最后一个可见的（通常最深/最具体）
+      }
+      if (best) return best;
+    } catch (e) { }
+    try {
+      var r = anchorEl.getBoundingClientRect();
+      var hit = document.elementFromPoint(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2));
+      if (hit && hit !== anchorEl && anchorEl.contains(hit)) return hit;
+    } catch (e2) { }
+    return anchorEl;
+  }
+
+  async function tutAutoStep(tryIdx) {
     var ti = tutInfo();
     if (!ti.on) return { ok: false, code: 'E_TUT_NONE' };
     var card = document.querySelector('.onboarding-tour-card');
     var txt = card ? String(card.innerText || '') : '';
+    // 2026-12-09 真机：点了外面那颗「食物」按钮之后，真正的执行要靠弹出小窗里的「确认」。
+    // 如果这一轮进来时确认框还挂着，先把它点掉，否则就会「点外面 → 弹框 → 再点外面 → 框又弹」原地打转。
+    var pendCf = tutConfirmBtn();
+    if (pendCf) {
+      var pw = String(pendCf.innerText || pendCf.getAttribute('aria-label') || '确认').replace(/\s+/g, ' ').trim();
+      tutRealClick(pendCf);
+      await new Promise(function (x) { setTimeout(x, 600); });
+      if (tutConfirmBtn()) tutRealClick(tutConfirmBtn());
+      tutTrace({ code: 'E_TUT_CONFIRM_PENDING', what: pw });
+      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：页面上还挂着确认框，先点了「' + pw + '」');
+      return { ok: true, code: 'E_TUT_CONFIRM_PENDING', step: ti.step, confirmed: pw };
+    }
     // ① 属性点（条件是「待分配归零」，卡片文字写的 1 点不算数）
     if (/待分配|属性点/i.test(txt) && /分配/i.test(txt)) {
       var gu = null;
       try { gu = await apiGetUser(); } catch (e) { gu = null; }
-      var ar = await autoAllocateEndurance(gu);
+      // 2026-12-09 真机第三轮：卡在 E_API_418「P1 模块未开启，拒绝写请求：/account/stats/allocate」。
+      // 总开关（master）只管发不发请求，属性点这条路还要过 cfg.modules.p1 这个练级模块闸门；
+      // 但「教程自动」是独立开关，用户只开教程时 P1 可能还是关的，于是教程永远过不了加点这一步。
+      // 处理：只在这一次加点期间临时把 P1 拨开，写完立刻恢复原值（与 autoRunOnce 里 L10042 同款手法，不留副作用）。
+      var prevP1 = cfg.modules.p1;
+      cfg.modules.p1 = 1;
+      log('info', '教程', '教程要加点：临时打开 P1 写闸门（结束恢复为 ' + (prevP1 ? '开' : '关') + '）');
+      var ar = null;
+      try { ar = await autoAllocateEndurance(gu); } finally { cfg.modules.p1 = prevP1; }
       if (ar && ar.ok) return { ok: true, code: 'E_TUT_ALLOC', step: ti.step, amount: ar.amount };
-      if (ar && ar.code === 'E_ALLOC_NO_POINTS') return { ok: false, code: 'E_TUT_ALLOC_NOPTS', step: ti.step };
-      if (ar && ar.code === 'E_ALLOC_MANUAL') {
+      // 2026-12-09 真机：服务端 unspent_points 已经为 0（人自己投过点、或脚本上一跳刚投完），
+      // autoAllocateEndurance 会回 E_ALLOC_NO_POINTS。这不是卡住，是「这一步要的加点到齐了」，
+      // 必须继续往下点 target（第 2 步的 target 就是「训练」按钮），否则第 2 步永远停在
+      // E_TUT_ALLOC_NOPTS 上（实测连跑 4 次全是它，教程再也不会前进）。
+      var allocDone = false;
+      if (ar && ar.code === 'E_ALLOC_NO_POINTS') {
+        allocDone = true;
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：已无待投属性点（' + ((ar && ar.note) || '') + '），直接往下点');
+      }
+      if (!allocDone && ar && ar.code === 'E_ALLOC_MANUAL') {
         log('info', '教程', '教程要分配属性点，但设置里选了「自己加点」：这步留给你自己点（脚本不替你决定投哪项）');
         return { ok: false, code: 'E_TUT_NEEDS_POINTS', step: ti.step };
       }
-      return { ok: false, code: (ar && ar.code) || 'E_TUT_ALLOC_FAIL', step: ti.step, note: (ar && ar.note) || '' };
+      if (!allocDone) return { ok: false, code: (ar && ar.code) || 'E_TUT_ALLOC_FAIL', step: ti.step, note: (ar && ar.note) || '' };
     }
     // ② 离开战场：这步没有 pulse 也没有按钮，只有回 dashboard 才推进
     if (/离开战场|离开本页/i.test(txt)) {
@@ -3178,24 +3500,59 @@ function buildPurchaseRows(input) {
     }
     // ③ 关闭此窗口：实测 Esc（合成的和 CDP 真键都试过）都不推进；点那层半透明遮罩才把上一步开的弹窗关掉
     if (/关闭此窗口|关闭窗口|关掉这个窗口|close this window/i.test(txt)) {
-      var backdrops = [].slice.call(document.querySelectorAll('div.fixed.inset-0')).filter(function (e) {
-        var c = String(e.className || '');
-        if (!/bg-black|backdrop-blur/.test(c)) return false;
-        if (/onboarding-tour/.test(c)) return false;          // 教程自己的容器不算
-        return tutVisible(e);
-      });
-      var bd = backdrops[backdrops.length - 1];                // 最上面那层
-      if (bd) {
-        tutRealClick(bd);
-        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：点了遮罩层关掉挡住的弹窗');
-        return { ok: true, code: 'E_TUT_BACKDROP', step: ti.step };
+      // 2026-12-09 改：不再「有遮罩就点遮罩、没有就按 Esc」一条路走到黑。
+      // 候选按 ①遮罩 ②浮层内关闭按钮 ③Esc 排队，同一张卡片最多试 3 次（tutAuto 会重进这一步）。
+      var cands = tutCloseCandidates();
+      var idx = Math.max(0, Math.min(Number(tryIdx) || 0, cands.length - 1));
+      var cand = cands[idx] || { kind: 'esc' };
+      if (cand.kind === 'backdrop' || cand.kind === 'closeBtn' || cand.kind === 'briefing') {
+        tutRealClick(cand.el);
+        var code3 = cand.kind === 'backdrop' ? 'E_TUT_BACKDROP' : (cand.kind === 'briefing' ? 'E_TUT_BRIEFING' : 'E_TUT_CLOSE_BTN');
+        var what3 = cand.kind === 'backdrop' ? '遮罩层' : (cand.kind === 'briefing' ? '「急件」信使立绘（翻页）' : '浮层里的关闭按钮');
+        tutTrace({ step: ti.step, code: code3, tried: idx, overlays: tutOverlays() });
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：点了' + what3 + '（候选 ' + (idx + 1) + '/' + cands.length + '）');
+        return { ok: true, code: code3, step: ti.step, tried: idx };
       }
       ['keydown', 'keyup'].forEach(function (kt) {
         document.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
         if (card) card.dispatchEvent(new KeyboardEvent(kt, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
       });
-      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：没有遮罩层，按 Esc 关卡片');
-      return { ok: true, code: 'E_TUT_ESC', step: ti.step };
+      tutTrace({ step: ti.step, code: 'E_TUT_ESC', tried: idx, overlays: tutOverlays() });
+      log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：按 Esc 关卡片（候选 ' + (idx + 1) + '/' + cands.length + '）；当页浮层：' + JSON.stringify(tutOverlays()));
+      return { ok: true, code: 'E_TUT_ESC', step: ti.step, tried: idx };
+    }
+    // ③.5 「打开快捷栏中的「X」」/「点击「X」」：这是教程最常见的指令形态，可原来只给「训练」写了一条手作分支，
+    //   其它模块要么落到 E_TUT_NO_TARGET，要么把快捷栏快捷键当目标 —— 而人早就在那个模块页上了，
+    //   点 quick-* 只是把当前页重新导航一遍，卡片等于没动（2026-12-10 新号 65472 二段第 1 步
+    //   「点击「工作」」实测：连续 E_TUT_CLICK ×3 → E_TUT_STUCK，人就站在 /zh-CN/work 上）。
+    //   改成一张「模块 → (模块页内动作 anchor, 快捷栏 anchor)」映射表，优先点动作（已在模块页时它才是真动作），
+    //   没有可见动作才退到快捷栏。判据必须是**带引号的整词指令**：卡片里还有「点击「战斗」右侧的食物按钮」
+    //   这类句子，朴素的 /训练|工作|战斗/ 会把第 7 步（吃一餐）错点成开战，所以要求引号后面紧跟句末标点/空白。
+    var modIns = tutModInstruction(txt);
+    if (modIns) {
+      var modEl = null, modSrc = '';
+      try {
+        var mae = modIns.act ? document.querySelector('[data-onboarding-anchor="' + modIns.act + '"]') : null;
+        if (mae && tutVisible(mae)) { modEl = mae; modSrc = modIns.act; }
+      } catch (e) { }
+      if (!modEl && modIns.quick) {
+        try {
+          var mqe = document.querySelector('[data-onboarding-anchor="' + modIns.quick + '"]');
+          if (mqe && tutVisible(mqe)) { modEl = mqe; modSrc = modIns.quick; }
+        } catch (e2) { }
+      }
+      if (modEl) {
+        var modEl2 = tutClickTarget(modEl);
+        tutRealClick(modEl2);
+        tutTrace({ step: ti.step, code: 'E_TUT_MOD_ANCHOR', tried: modSrc, overlays: tutOverlays() });
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：按指令「' + modIns.name + '」点了 ' + modSrc);
+        var cfM = await tutConfirmAfterClick();
+        if (cfM) {
+          log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：' + modSrc + ' 弹了确认框，已点「' + cfM + '」');
+          return { ok: true, code: 'E_TUT_MOD_CONFIRMED', step: ti.step, clicked: modSrc, confirmed: cfM };
+        }
+        return { ok: true, code: 'E_TUT_MOD_ANCHOR', step: ti.step, clicked: modSrc };
+      }
     }
     // ④ 卡片自己的按钮：卡片上的按钮都是教程控件（「明白了 / 稍后 / 我找到了 / 查看我的后续步骤」…），
     //    唯一不点的是「跳过教程」（跳过会丢掉教程奖励，不能脚本替用户决定）。先按常用词挑，挑不到就取第一个非跳过按钮。
@@ -3211,6 +3568,11 @@ function buildPurchaseRows(input) {
       var what4 = String(cardBtn.innerText || '').replace(/\s+/g, ' ').trim();
       tutRealClick(cardBtn);
       log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：点了卡片上的「' + what4 + '」');
+      var cf4 = await tutConfirmAfterClick();
+      if (cf4) {
+        log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：卡片按钮弹了确认框，已点「' + cf4 + '」');
+        return { ok: true, code: 'E_TUT_CARD_CLICK_CONFIRMED', step: ti.step, clicked: what4, confirmed: cf4 };
+      }
       return { ok: true, code: 'E_TUT_CARD_CLICK', step: ti.step, clicked: what4 };
     }
     // ⑤ 高亮框对应的 anchor：认 anchor 就不用猜文字
@@ -3219,9 +3581,15 @@ function buildPurchaseRows(input) {
       var anchor = (t.getAttribute && t.getAttribute('data-onboarding-anchor')) || '';
       var what5 = String(t.innerText || (t.getAttribute && t.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
       if (anchor || t.tagName === 'BUTTON') {
-        tutRealClick(t);
+        var tg5 = tutClickTarget(t);
+        tutRealClick(tg5);
         var label = anchor || what5.slice(0, 24);
         log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + '/' + ti.total + ' 步：点了「' + label + '」' + (what5 ? '' : '（无文字）'));
+        var cf = await tutConfirmAfterClick();
+        if (cf) {
+          log('info', '教程', '第 ' + (ti.step == null ? '?' : ti.step) + ' 步：点的东西弹了确认框，已点「' + cf + '」');
+          return { ok: true, code: 'E_TUT_CLICK_CONFIRMED', step: ti.step, clicked: label, confirmed: cf };
+        }
         return { ok: true, code: 'E_TUT_CLICK', step: ti.step, clicked: label };
       }
       return { ok: false, code: 'E_TUT_UNKNOWN_TARGET', step: ti.step, note: '亮起的不是按钮也不是 anchor：' + (t.tagName + ' ' + what5.slice(0, 30)) };
@@ -3232,28 +3600,56 @@ function buildPurchaseRows(input) {
     };
   }
 
+  function tutInfoStep() {
+    try { var ti = tutInfo(); return ti && ti.step != null ? ti.step : null; } catch (e) { return null; }
+  }
+
   async function tutAuto(maxIter) {
     if (AUTO.tutRunning) return { ok: false, code: 'E_TUT_BUSY' };
     AUTO.tutRunning = true;
-    var steps = 0, stuck = 0, lastKey = null, acts = [];
+    var steps = 0, stuck = 0, lastKey = null, acts = [], miss = 0;
     var lim = maxIter || 24;
+    tutAutoMark(tutInfoStep(), acts, 'start');
     try {
       for (var i = 0; i < lim; i++) {
         var ti = tutInfo();
         if (!ti.on) {
+          // 2026-12-10 真机（新号 65472）：刚 reload 完 / 刚切到战场页，教程卡还没渲染出来的那一瞬
+          //   info().on 也是 false —— 原实现第一轮就判「教程已做完」并 return DONE（steps:0，还打了一行
+          //   「新手教程已做完」的日志）。假完成比卡住更坏：上层会以为没有教程要做、直接跳过。
+          //   判据改成「真的点过东西之后卡片才消失」：一次都没点过就先等卡片出现（最多 3 次 × 1.2s），
+          //   等不到就说实话（E_TUT_CARD_ABSENT），不冒充做完。
+          if (steps === 0 && miss < 3) {
+            miss++;
+            await new Promise(function (x) { setTimeout(x, 1200); });
+            continue;
+          }
+          if (steps === 0) {
+            log('warn', '教程', '没有看到教程卡片（等了约 3.6 秒）：可能教程已完成，也可能页面还没渲染出来，这一轮不算数');
+            AUTO.tutLast = { code: 'E_TUT_CARD_ABSENT', steps: 0, acts: acts, at: Date.now() };
+            return { ok: false, code: 'E_TUT_CARD_ABSENT', steps: 0, acts: acts };
+          }
           log('ok', '教程', '新手教程已做完（脚本自己点了 ' + steps + ' 次，最后一处：' + (acts[acts.length - 1] || '-') + '）');
+          AUTO.tutLast = { code: 'E_TUT_DONE', steps: steps, acts: acts, at: Date.now() };
           return { ok: true, code: 'E_TUT_DONE', steps: steps, acts: acts };
         }
         var key = String(ti.step) + '/' + String(ti.total) + '|' + String(ti.text || '').slice(0, 40);
         if (key === lastKey) stuck++; else { stuck = 0; lastKey = key; }
-        if (stuck >= 2) {
+        // 2026-12-09：同一步连点 2 次没推进 ⇒ 先换「关闭此窗口」的候选（最多 3 个），换完还不动才判死。
+        var tries = Math.min(stuck, 2);
+        if (stuck >= 3) {
+          var ov = tutOverlays();
           log('warn', '教程', '教程卡住不动了（第 ' + ti.step + '/' + ti.total + ' 步）：' + String(ti.text || '').replace(/\s+/g, ' ').slice(-70)
             + ' —— 这一步站点要的是「真人点击」（脚本发的合成事件它不认），亮起的地方手点一下就过。');
-          return { ok: false, code: 'E_TUT_STUCK', step: ti.step, steps: steps, acts: acts };
+          log('info', '教程', '卡住时页面上压着的浮层：' + JSON.stringify(ov));
+          tutTrace({ step: ti.step, code: 'E_TUT_STUCK', overlays: ov });
+          AUTO.tutLast = { code: 'E_TUT_STUCK', step: ti.step, total: ti.total, steps: steps, acts: acts, overlays: ov, at: Date.now() };
+          return { ok: false, code: 'E_TUT_STUCK', step: ti.step, steps: steps, acts: acts, overlays: ov };
         }
-        var r = await tutAutoStep();
+        var r = await tutAutoStep(tries);
         steps++;
         acts.push((r && r.code) || '?');
+        tutAutoMark(ti.step, acts, (r && r.code) || '?');
         if (!r || !r.ok) {
           if (r && r.code === 'E_TUT_NEEDS_POINTS') return { ok: false, code: r.code, step: ti.step, steps: steps, acts: acts };
           log('warn', '教程', '教程这一步脚本做不了：' + ((r && (r.note || r.code)) || '未知原因'));
@@ -3265,6 +3661,7 @@ function buildPurchaseRows(input) {
       return { ok: false, code: 'E_TUT_MAX', steps: steps, acts: acts };
     } finally {
       AUTO.tutRunning = false;
+      tutAutoFlagClear();
     }
   }
 
@@ -3481,6 +3878,513 @@ function buildPurchaseRows(input) {
       totalGold: (energyGold != null || ticketGold != null) ? (energyGold || 0) + (ticketGold || 0) : null, known: (energyGold != null || ticketGold != null) };
   }
 
+  // ───── 缺货全球采购（2026-12-10 Human 定稿口径）─────
+  //   Human 原话（grill 两轮，逐条答过）：「缺货先扫描全国市场，看哪个国家的东西最便宜，然后看该国对应的
+  //   货币汇率，这个汇率的数量不够兑换后买这个物品，够的话再飞过去，不够的话就继续计算看汇率第二条的价格
+  //   是否划算，这个需要整体计算，如果不划算则不考虑，直接去排名第二便宜的地方继续这样计算。」+
+  //   「缺这个东西，那不用管省多少，只要当前市场最低价就能飞」+「够训练 10 次的量就飞」+
+  //   「钱不够买不起，则只买能买得起的数量」+「v1 只用现有金币」。
+  //   落地口径：
+  //     ① 换汇成本按 SELL 盘口**逐档累加**（rate = 金币/1 单位本币，amount = 该档可成交的本币量），
+  //        不吃加权中位数 —— 中位数会把「第一档吃光后第二档贵 3 倍」这件事抹平（这正是 Human 说的「第二条价格」）。
+  //     ② 假单（`1000@0.475`、`997@0.02` 这类钓鱼挂单）用「连续可信段」挡：从最低价往上吃，
+  //        相邻档 rate 跳超过 maxJump(10×) 就截断，段外的单一张都不吃。
+  //     ③ 总成本 = 货值（按 supply 逐档，不是最低价×件数）+ 换汇成本 + 机票/能耗（tripGoldEstimate 现成）。
+  //     ④ 选国按**性价比**（2026-12-10 二次修订，用户原话「这个是不对的，还是要计算价值，按性价比最高（最划算）
+  //        的买，万一本国也是虚假报价呢」「如果不划算则不考虑，直接去排名第二便宜的地方继续这样计算」）：
+  //        每件到手成本（货值 + 逐档换汇 + 机票折金）从低走高逐个判 —— 本国同样要过闸门，
+  //        不再「本国有货就买本国」；外国只有在「相对本国省下的钱 ≥ 机票」时才算划算
+  //        （机票能耗取不到时按纯比价：只要比本国便宜就算）。全都跳过才退回本国/部分量。
+  //        另加一道量闸：一趟买到的量够不够 flyMinTrain(10) 次训练（需求本身不足就按需求算），
+  //        够不着就标「不飞（量不够摊机票）」而不硬飞。
+  //     ⑤ 金币不够就按钱封顶：买得起多少买多少，一个都不买才不飞；v1 不自动变卖任何资产。
+  //     ⑥ 顺序 = 比价 → 飞到该国 → 当地逐档换汇 → 逐张 offer 下单 → 回读钱包/库存。
+  var BUY_GLOBAL = {
+    ttlMs: 600000,          // 行情/盘口缓存 10 分钟（Human 选定：按需扫 + 10 分钟缓存）
+    maxJump: 10,            // 相邻档 rate 跳 >10× ⇒ 假单，段外不吃
+    flyMinTrain: 10,        // 一趟至少够 10 次训练
+    scanConcurrency: 6,
+    maxBuysPerFly: 20,      // 一趟最多下 20 张 offer（防手滑扫光整段、也防把价格买上去）
+    fxMaxTiers: 8           // 换汇最多吃 8 档
+  };
+  var fxBookCache = { at: {}, rows: {}, last: null };
+  var buyGlobalCache = { at: 0, key: '', res: null };
+
+  async function fxBookRows(curId, force) {
+    var k = String(Number(curId));
+    if (!force && fxBookCache.rows[k] && (Date.now() - (fxBookCache.at[k] || 0)) < BUY_GLOBAL.ttlMs) {
+      return { ok: true, rows: fxBookCache.rows[k], at: fxBookCache.at[k], cached: true };
+    }
+    try {
+      var resp = await rawFetch(API + '/market/coin/get', {
+        method: 'POST', credentials: 'omit', cache: 'no-store',
+        headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'currency_id=' + encodeURIComponent(String(curId)) + '&transaction=SELL'
+      });
+      var j = await resp.json();
+      var arr = (j && Array.isArray(j.data)) ? j.data : [];
+      var rows = [];
+      for (var i = 0; i < arr.length; i++) {
+        var o = arr[i], rate = Number(o.rate), amt = Number(o.amount);
+        if (!isFinite(rate) || rate <= 0) continue;     // rate 必须 >0：0 或非数就是坏单
+        if (!isFinite(amt) || amt <= 0) continue;       // 没有可成交量的单不算深度
+        rows.push({ id: o.id, rate: rate, amount: amt });
+      }
+      rows.sort(function (a, b) { return a.rate - b.rate; });
+      fxBookCache.rows[k] = rows; fxBookCache.at[k] = Date.now();
+      return { ok: true, rows: rows, at: Date.now(), cached: false, rawCount: arr.length };
+    } catch (e) {
+      var old = fxBookCache.rows[k];
+      return { ok: !!old && old.length > 0, rows: old || [], code: old ? 'E_FX_BOOK_CACHE' : 'E_FX_BOOK_READ_FAIL', note: (e && e.message) || String(e) };
+    }
+  }
+  // 连续可信段：从最低价起算，rate 相对**上一档**跳 >maxJump 倍即截断；返回段内单 + 段外条数
+  function fxTrustedSeg(rows) {
+    var src = (rows || []).slice().sort(function (a, b) { return a.rate - b.rate; });
+    var seg = [], prev = null, cutAt = null, skipped = 0;
+    for (var i = 0; i < src.length; i++) {
+      var r = src[i];
+      if (prev != null && r.rate > prev * BUY_GLOBAL.maxJump) { cutAt = r.rate; skipped = src.length - i; break; }
+      seg.push(r); prev = r.rate;
+    }
+    return { seg: seg, skipped: skipped, cutAt: cutAt, total: src.length };
+  }
+  // 纯函数：逐档累加「买 needLocal 本币要花多少金币」。凑不满就如实 filled<need（不许按均价外推）
+  function fxBookCostOf(rows, needLocal) {
+    var need = Number(needLocal);
+    var t = fxTrustedSeg(rows);
+    var out = {
+      needLocal: need, costGold: 0, filled: 0, avgRate: null, tiers: [],
+      segCount: t.seg.length, totalCount: t.total, skipped: t.skipped, cutAt: t.cutAt,
+      bestRate: t.seg.length ? t.seg[0].rate : null
+    };
+    if (!isFinite(need) || need <= 0) return { ...out, ok: true, code: 'E_FX_NO_NEED' };
+    if (!t.seg.length) return { ...out, ok: false, code: 'E_FX_NO_OFFER' };
+    var left = need;
+    for (var i = 0; i < t.seg.length && i < BUY_GLOBAL.fxMaxTiers; i++) {
+      var r = t.seg[i];
+      var take = Math.min(left, r.amount);
+      if (!(take > 0)) continue;
+      var takeR = Math.floor(take * 1000) / 1000;      // 服务端 amount 是 3 位小数
+      if (!(takeR > 0)) continue;
+      out.tiers.push({ id: r.id, rate: r.rate, amount: r.amount, take: takeR, gold: takeR * r.rate });
+      out.costGold += takeR * r.rate;
+      out.filled += takeR;
+      left -= takeR;
+      if (left <= 1e-9) break;
+    }
+    out.costGold = Math.round(out.costGold * 100000) / 100000;
+    out.filled = Math.round(out.filled * 1000) / 1000;
+    out.avgRate = out.filled > 0 ? (Math.round((out.costGold / out.filled) * 100000) / 100000) : null;
+    out.slippageX = (out.avgRate != null && out.bestRate) ? (Math.round((out.avgRate / out.bestRate) * 100) / 100) : null;
+    out.ok = out.filled >= need - 1e-6;
+    out.left = Math.max(0, Math.round((need - out.filled) * 1000) / 1000);
+    return out;
+  }
+  // 真换：按逐档计划逐张 /market/coin/buy（没钱就少买，绝不多花）
+  async function fxAcquireLocalTiers(curId, needLocal, opt) {
+    opt = opt || {};
+    var need = Number(needLocal);
+    if (!isFinite(need) || need <= 0) return { ok: true, code: 'E_FX_NO_NEED', spentGold: 0, gotLocal: 0, tiers: [] };
+    var book = await fxBookRows(curId, !!opt.fresh);
+    if (!book.rows || !book.rows.length) return { ok: false, code: book.code || 'E_FX_NO_OFFER', bookEmpty: true };
+    var plan = fxBookCostOf(book.rows, need);
+    if (!plan.tiers.length) return { ok: false, code: 'E_FX_NO_OFFER', plan: plan };
+    var budget = isFinite(Number(opt.gold)) ? Number(opt.gold) : null;
+    if (budget == null) {
+      try { var w = await readWalletNow(); budget = w && isFinite(Number(w['1'])) ? Number(w['1']) : null; } catch (e) { budget = null; }
+    }
+    if (budget == null) return { ok: false, code: 'E_FX_NO_GOLD_READ', plan: plan };
+    var spent = 0, got = 0, done = [];
+    for (var i = 0; i < plan.tiers.length; i++) {
+      var t = plan.tiers[i];
+      var afford = Math.max(0, budget - spent) / t.rate;
+      var take = Math.floor(Math.min(t.take, afford) * 1000) / 1000;
+      if (!(take > 0)) { done.push({ id: t.id, take: 0, code: 'E_FX_BUDGET_SHORT' }); break; }
+      var r = null;
+      try {
+        try { await ensureActivity(); } catch (eA) { }
+        var resp = await rawFetch(API + '/market/coin/buy', {
+          method: 'POST', credentials: 'omit', cache: 'no-store',
+          headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'offerid=' + encodeURIComponent(String(t.id)) + '&amount=' + encodeURIComponent(String(take)) + '&scope=self'
+        });
+        var rj = await resp.json().catch(function () { return null; });
+        r = { ok: resp.status === 200 && Number(rj && rj.code) === 200, status: resp.status, code: Number(rj && rj.code), desc: (rj && rj.description) || '', data: (rj && rj.data) || null };
+      } catch (e2) {
+        r = { ok: false, status: 0, code: 0, desc: String((e2 && e2.message) || e2) };
+      }
+      done.push({ id: t.id, rate: t.rate, take: take, ok: r.ok, status: r.status, desc: r.desc });
+      if (!r.ok) {
+        log('warn', 'FX', '逐档换汇第 ' + (i + 1) + ' 档失败（offer ' + t.id + ' take ' + take + '）：' + (r.desc || r.status));
+        break;                                        // 一档失败就停：后面更贵，硬吃只会亏
+      }
+      spent += take * t.rate;
+      got += take;
+      log('ok', 'FX', '逐档换汇 ' + (i + 1) + '/' + plan.tiers.length + '：' + take + ' 本币 @ ' + t.rate + ' = ' + (Math.round(take * t.rate * 10000) / 10000) + ' G');
+    }
+    var res = {
+      ok: got >= need - 1e-6, code: got >= need - 1e-6 ? 'E_FX_OK' : 'E_FX_PARTIAL',
+      spentGold: Math.round(spent * 100000) / 100000, gotLocal: Math.round(got * 1000) / 1000,
+      needLocal: need, avgRate: got > 0 ? Math.round((spent / got) * 100000) / 100000 : null,
+      plan: plan, tiers: done
+    };
+    fxBookCache.at[String(Number(curId))] = 0;        // 成交后盘口变了，作废缓存
+    fxBookCache.rows[String(Number(curId))] = null;
+    log('info', 'FX', '换汇收尾：花 ' + fmtNum(res.spentGold) + ' G 换到 ' + fmtNum(res.gotLocal) + '/' + need + ' 本币（均价 ' + (res.avgRate == null ? '—' : res.avgRate) + '）');
+    return res;
+  }
+  // 某国某 item/quality 的挂单（按单价升序），带 supply（比价要按深度逐档算，不能只看最低价）
+  async function xmOffersOf(countryId, itemId, q) {
+    try {
+      var resp = await rawFetch(API + '/market/get', {
+        method: 'POST', credentials: 'omit', cache: 'no-store',
+        headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'countryid=' + encodeURIComponent(String(countryId))
+          + (isTicketItem(itemId) ? '' : '&type=food')
+          + (q == null ? '' : '&quality=' + encodeURIComponent(String(q)))
+          + '&limit=200'
+      });
+      var j = await resp.json();
+      var of = (j && j.data && Array.isArray(j.data.offers)) ? j.data.offers : [];
+      try { mhRecordScan(countryId, of); } catch (e) { }
+      var list = [], curId = null;
+      for (var i = 0; i < of.length; i++) {
+        var o = of[i];
+        if (Number(o.item_id) !== Number(itemId)) continue;
+        if (q != null && String(o.quality) !== String(q)) continue;
+        var v = Number(o.value), sup = Number(o.supply || 0);
+        if (!isFinite(v) || v <= 0 || !(sup > 0)) continue;
+        if (o.currency && o.currency.id != null) curId = Number(o.currency.id);
+        list.push({ id: o.id, value: v, supply: sup, seller: (o.seller && o.seller.id) || null });
+      }
+      list.sort(function (a, b) { return a.value - b.value; });
+      return { ok: true, offers: list, curId: curId, supTotal: list.reduce(function (s, x) { return s + x.supply; }, 0) };
+    } catch (e) {
+      return { ok: false, offers: [], curId: null, supTotal: 0, note: (e && e.message) || String(e) };
+    }
+  }
+  // 纯函数：按 supply 逐档算出「买 want 件要多少本币 + 均价」，凑不满就如实少
+  function itemCostOf(offers, want) {
+    var need = Number(want), out = { want: need, localCost: 0, filled: 0, avgUnit: null, tiers: [], bestUnit: null };
+    if (!isFinite(need) || need <= 0) return { ...out, ok: true, code: 'E_ITEM_NO_NEED' };
+    var left = need;
+    for (var i = 0; i < (offers || []).length && i < 30; i++) {
+      var o = offers[i];
+      out.bestUnit = out.bestUnit == null ? o.value : out.bestUnit;
+      var take = Math.min(left, o.supply);
+      if (!(take > 0)) continue;
+      out.tiers.push({ id: o.id, value: o.value, supply: o.supply, take: take, local: take * o.value });
+      out.localCost += take * o.value;
+      out.filled += take;
+      left -= take;
+      if (left <= 1e-9) break;
+    }
+    out.localCost = Math.round(out.localCost * 100000) / 100000;
+    out.avgUnit = out.filled > 0 ? Math.round((out.localCost / out.filled) * 100000) / 100000 : null;
+    out.ok = out.filled >= need - 1e-6;
+    out.left = Math.max(0, need - out.filled);
+    return out;
+  }
+  // 需求侧（Human 原话：「提前计算好吃的面包以及医疗包使用的前提下总共能有多少体力值，对应多少 Q1 面包，
+  //   然后就买这个数量」）：体力池 → 训练次数 → 今日捐赠份数。Q1 面包在规格里能量 UNKNOWN，只当捐赠物，
+  //   所以折算链是「体力 → 训练次数 → 捐赠份数（封顶 required）」，不拿 Q1 反推体力。
+  async function donationNeedNow(opt) {
+    opt = opt || {};
+    var ov = null, gu = null, inv = null;
+    try { var d = await apiRead('/training/overview', { method: 'GET' }); ov = (d && d.data) || {}; } catch (e) { ov = null; }
+    try { gu = await apiGetUser(); } catch (e) { gu = null; }
+    try { inv = opt.inv || await apiInventory(); } catch (e) { inv = null; }
+    var eb = (gu && gu.energy_bars) || {};
+    var n2 = function (a, b) { var v = Number(a != null ? a : b); return isFinite(v) ? v : null; };
+    var energy = n2(ov && ov.energy, eb.energy);
+    var maxE = n2(eb.max_energy, state.snapshot && state.snapshot.maxEnergy);
+    var cost = n2(ov && ov.energy_cost, AUTO.TRAIN_MIN_ENERGY) || 10;
+    var pool = energy == null ? 0 : energy;
+    var eaten = 0;
+    for (var q = 5; q >= 2; q--) {
+      var per = breadEnergyOf(q);                       // Q5=50 Q4=40 Q3=30 Q2=20；Q1 故意缺席
+      if (per == null) continue;
+      var cnt = autoCountItem(inv, breadItemId(q));      // itemid = 品质 + 1（Q5→6）
+      if (!cnt) continue;
+      pool += cnt * per; eaten += cnt;
+    }
+    // 医疗包（item 48）实测「一次回满」：只按一个包、且只补到上限的缺口计入，多个包不叠加
+    var medkits = autoCountItem(inv, AUTO.MEDIC_ITEMID) || 0;
+    if (medkits > 0 && maxE != null && energy != null) pool += Math.max(0, maxE - Math.min(pool, maxE));
+    var trains = Math.floor(pool / cost);
+    var dItem = Number((cfg.p1 && cfg.p1.donationItemId) || AUTO.DONATE_ITEMID) || AUTO.DONATE_ITEMID;
+    var chosen = (ov && ov.donation_options || []).filter(function (o) { return Number(o.item_id) === dItem; })[0] || null;
+    var required = chosen ? Number(chosen.required) : null;
+    if (!isFinite(required) || required <= 0) required = AUTO.DONATE_REQUIRED_DEFAULT;
+    var donate = Math.min(trains, required);
+    var availInOv = chosen ? Number(chosen.available) : null;  // overview 自报可用份数（训练门禁认这个字段）
+    var haveOv = isFinite(availInOv) ? availInOv : null;
+    var haveInv = autoCountItem(inv, dItem) || 0;              // 背包实数（两个字段口径不同，取大的那个，宁可不重复买）
+    var have = haveOv != null ? Math.max(haveOv, haveInv) : haveInv;
+    var buyQ1 = Math.max(0, donate - have);
+    var out = {
+      energy: energy, maxEnergy: maxE, energyCost: cost, foodsEaten: eaten, medkits: medkits,
+      pool: Math.round(pool * 100) / 100, trains: trains, dailyRequired: required,
+      donateNeed: donate, haveQ1: have, haveInv: haveInv, overviewAvailable: haveOv,
+      buyQ1: Math.round(buyQ1 * 1000) / 1000, itemId: dItem
+    };
+    out.worthTrain = Math.min(out.buyQ1, BUY_GLOBAL.flyMinTrain);  // 飞行门槛：需求不足 10 次就按需求算
+    out.note = '体力池 ' + out.pool + '（现 ' + (energy == null ? '?' : energy) + ' + 面包 ' + eaten + ' 个 + 医疗包 ' + medkits + ' 个）'
+      + ' → 可练 ' + trains + ' 次 → 今日捐赠需 ' + donate + ' 份（required ' + required + '）· 已有 Q1 ' + have
+      + '（背包 ' + haveInv + ' / overview ' + (haveOv == null ? '—' : haveOv) + '）⇒ 要买 ' + out.buyQ1;
+    log('info', 'BUY', '采购需求：' + out.note);
+    return out;
+  }
+  // 比价（升级版）：逐国算 货值(逐档) + 换汇(逐档) + 机票能耗，按「到手一件的总成本」排序
+  // 选国：纯函数（无网络、无副作用），好让它能被脱网测试 —— 这是「本国也是假单」那条口径的唯一执行点。
+  function buyGlobalChoose(rows, need, opt) {
+    rows = rows || []; opt = opt || {};
+    var homeRow = null;
+    for (var h = 0; h < rows.length; h++) { if (rows[h].isHome && rows[h].itemFilled >= need) { homeRow = rows[h]; break; } }
+    var homeUnit = (homeRow && homeRow.perUnitGold != null) ? homeRow.perUnitGold : null;
+    var pick = null, pickPartial = null, pickWhy = '', skipLog = [];
+    for (var m = 0; m < rows.length; m++) {
+      var r = rows[m];
+      if (!pickPartial && r.itemFilled > 0) pickPartial = r;
+      if (!(r.itemFilled >= need)) { skipLog.push(r.name + ' 供量不足 ' + r.itemFilled + '<' + need); continue; }
+      if (!r.fxOk) { skipLog.push(r.name + ' 换汇凑不满'); continue; }
+      if (r.isHome) { pick = r; pickWhy = '本国且最划算'; break; }
+      var tripCost = Number(r.tripGold) || 0;
+      var savings = (homeUnit != null && r.perUnitGold != null) ? (homeUnit - r.perUnitGold) * need : null;
+      if (savings != null && savings <= 1e-9) { skipLog.push(r.name + ' 不比本国便宜（每件 ' + fmtNum(r.perUnitGold) + ' vs 本国 ' + fmtNum(homeUnit) + '）'); continue; }
+      if (tripCost > 0 && savings != null && savings < tripCost) { skipLog.push(r.name + ' 只省 ' + fmtNum(savings) + ' G，付不起机票 ' + fmtNum(tripCost) + ' G'); continue; }
+      pick = r; pickWhy = '跨国更划算' + (savings == null ? '（本国的货已被假单剔除，无从比价）' : '（省 ' + fmtNum(savings) + ' G）'); break;
+    }
+    return { homeRow: homeRow, pick: pick, pickPartial: pickPartial, pickWhy: pickWhy, skipLog: skipLog,
+      chosen: pick || ((homeRow && !opt.forceFly) ? homeRow : null) || pickPartial };
+  }
+  async function buyGlobalScan(itemId, q, needUnits, opt) {
+    opt = opt || {};
+    var need = Number(needUnits);
+    if (!isFinite(need) || need <= 0) need = 1;
+    var key = [Number(itemId), Number(q), need].join(':');
+    if (!opt.fresh && buyGlobalCache.res && buyGlobalCache.key === key && (Date.now() - buyGlobalCache.at) < BUY_GLOBAL.ttlMs) {
+      return { ...buyGlobalCache.res, cached: true };
+    }
+    var cs = await xmCountries();
+    if (!cs.length) return { ok: false, code: 'E_XM_NO_COUNTRIES' };
+    var trip = tripGoldEstimate();
+    var gold = null;
+    try { var w = await readWalletNow(); gold = w && isFinite(Number(w['1'])) ? Number(w['1']) : null; } catch (e) { gold = null; }
+    // 2026-12-10：本国 id 优先用 locInfo()（读页面/商店里的真实位置），state.snapshot 在刚开页时常常还是空的，
+    //   空的时候「本国」根本认不出来 —— 真机就出现过 Poland 被判成「非本国」，比价基准整体失效。
+    var homeCid = Number((locInfo() || {}).countryId || (state.snapshot && state.snapshot.countryId) || 0);
+    var rows = [];
+    // 单国建行：抽出来是为了「本国行缺失时能单独重试一次」——本国是比价基准，它掉了整张排名都不作数
+    async function rowOf(c) {
+      var mo = await xmOffersOf(c.id, itemId, q);
+      if (!mo.ok || !mo.offers.length) return null;
+        var curId = mo.curId || c.curId;
+        var ic = itemCostOf(mo.offers, need);
+        if (!(ic.filled > 0)) return null;
+        var book = await fxBookRows(curId);
+        var fc = book.rows && book.rows.length ? fxBookCostOf(book.rows, ic.localCost) : { ok: false, code: 'E_FX_NO_OFFER', costGold: null, filled: 0, tiers: [] };
+        // 换汇凑不满 ⇒ 该国的「可行量」= 换汇能填多少本币对应能买的件数（按逐档货值反推）
+        var affordUnits = ic.filled;
+        if (!fc.ok && fc.costGold != null && ic.avgUnit) affordUnits = Math.min(ic.filled, Math.floor((fc.filled / (ic.localCost / ic.filled)) * 1000) / 1000);
+        var itemGold = ic.localCost * (fc.avgRate != null ? fc.avgRate : (fxCache.rates[String(curId)] || 0));
+        var exGold = fc.costGold == null ? null : fc.costGold;
+        var tripGold = trip && trip.totalGold != null ? Number(trip.totalGold) : 0;
+        var total = (exGold == null ? null : exGold + (ic.localCost * (fc.avgRate || 0)) + tripGold);
+        return {
+          id: c.id, name: c.name, curId: curId, curName: c.curName, isHome: c.id === homeCid,
+          unitLocal: ic.bestUnit, supply: mo.supTotal, wantLocal: ic.localCost,
+          itemTiers: ic.tiers.length, itemFilled: ic.filled, itemAvgUnit: ic.avgUnit,
+          fxBookTiers: fc.tiers ? fc.tiers.length : 0, fxSeg: fc.segCount, fxSkipped: fc.skipped,
+          fxCostGold: exGold, fxAvgRate: fc.avgRate, fxOk: !!fc.ok, fxLeft: fc.left,
+          goldNeeded: total, goldHave: gold,
+          affordable: total == null || gold == null ? null : gold >= total,
+          perUnitGold: (total != null && ic.filled > 0) ? (total / ic.filled) : null,
+          tripGold: tripGold
+        };
+    }
+    for (var i = 0; i < cs.length; i += BUY_GLOBAL.scanConcurrency) {
+      var slice = cs.slice(i, i + BUY_GLOBAL.scanConcurrency);
+      var got = await Promise.all(slice.map(rowOf));
+      for (var k = 0; k < got.length; k++) if (got[k]) rows.push(got[k]);
+    }
+    // 本国行缺失 ⇒ 单独重试一次（真机踩过：Poland 的 raw offers 有 9 张、itemCost ok，但并发扫描里整行消失，
+    //   而本国是比价的基准，缺了它 savings 全变 null、「划不划算」就无从判断）
+    if (homeCid && !rows.some(function (x) { return x.isHome; })) {
+      var hc = null;
+      for (var q2 = 0; q2 < cs.length; q2++) { if (Number(cs[q2].id) === homeCid) { hc = cs[q2]; break; } }
+      if (hc) {
+        var hrow = await rowOf(hc);
+        if (hrow) { rows.push(hrow); log('info', 'BUY', '本国行首次缺失，单独重试后补上：' + hrow.name + ' ' + fmtNum(hrow.wantLocal) + ' ' + (hrow.curName || '')); }
+        else log('warn', 'BUY', '本国行重试仍为空：' + hc.name + '（本轮比价缺基准）');
+      }
+    }
+    rows.sort(function (a, b) {
+      if (a.perUnitGold == null) return 1;
+      if (b.perUnitGold == null) return -1;
+      return a.perUnitGold - b.perUnitGold;
+    });
+    // 选国（2026-12-10 按用户口径改）：一律按「每件到手总成本」从低走高逐个判，本国也走同一条闸门。
+    //   理由：本国报价同样可能是假单 —— 假单已在 itemCostOf/fxBookCostOf 里按「相邻档 50×」剔掉，
+    //   剔完本国可能不剩货、也可能并不便宜；「本国有货就先买本国」会把这种情形硬买下来（用户原话：
+    //   万一本国也是虚假报价呢）。判定顺序（排名第 1 → 第 N）：
+    //     ① 供量不够 need、或换汇凑不满 ⇒ 跳过，看下一个（不划算就不考虑，直接去第二便宜的地方）
+    //     ② 本国 ⇒ 直接落地（省机票）
+    //     ③ 外国 ⇒ 得先算得过账：tripGold > 0 时要求「相对本国省下的钱 ≥ 机票」；
+    //        tripGold == 0（机票能耗取不到）时按纯比价 —— 只要比本国每件便宜就算划算
+    //   全部被跳过 ⇒ 本国够货就本国；否则退到「第一个能凑部分量的」并标 forced（缺货优先于省钱）
+    //   抽成纯函数是为了能脱网做判别力测试（见 D.buy.choose）。
+    var cho = buyGlobalChoose(rows, need, opt);
+    var homeRow = cho.homeRow, pick = cho.pick, pickPartial = cho.pickPartial, pickWhy = cho.pickWhy, skipLog = cho.skipLog;
+    var chosen = cho.chosen;
+    var res = {
+      ok: !!rows.length, itemId: Number(itemId), q: Number(q), need: need, at: Date.now(),
+      rows: rows, pick: pick, pickPartial: pickPartial, chosen: chosen,
+      homeRow: homeRow, homeHasEnough: !!homeRow,
+      trip: trip, goldHave: gold,
+      flyWorthTrain: null, note: ''
+    };
+    if (chosen) {
+      // 飞行门槛：这次能买到的量对应多少次训练（食物按 10×quality 体力折，Q1 面包按 1 份 = 1 次训练）
+      var energyPerUnit = (Number(itemId) === 2) ? (breadEnergyOf(q) != null ? breadEnergyOf(q) : AUTO.TRAIN_MIN_ENERGY) : null;
+      var trains = energyPerUnit ? Math.floor((chosen.itemFilled * energyPerUnit) / (AUTO.TRAIN_MIN_ENERGY || 10)) : chosen.itemFilled;
+      res.flyWorthTrain = trains;
+      res.worthTrain = Math.min(need, BUY_GLOBAL.flyMinTrain);
+      res.canFly = chosen.isHome ? false : (chosen.itemFilled >= 1 && trains >= res.worthTrain);
+      res.buyLocal = !!chosen.isHome;
+      res.flyWhy = pickWhy;
+      res.skipped = skipLog.slice(0, 8);
+      res.code = chosen.isHome ? (pick ? 'E_BUY_HOME_BEST' : (homeRow ? 'E_BUY_HOME_ENOUGH' : 'E_BUY_HOME_PARTIAL'))
+        : (pick ? 'E_BUY_FOREIGN_BEST' : 'E_BUY_FORCED');
+      res.note = chosen.name + '（排名 ' + (rows.indexOf(chosen) + 1) + '/' + rows.length + '，' + (pickWhy || '兜底') + '）：'
+        + '逐档货值 ' + fmtNum(chosen.wantLocal) + ' ' + (chosen.curName || '本币')
+        + ' · 换汇 ' + (chosen.fxCostGold == null ? '?' : fmtNum(chosen.fxCostGold)) + ' G（' + chosen.fxBookTiers + ' 档，跳过 ' + chosen.fxSkipped + ' 张假单）'
+        + ' · 机票能耗 ' + fmtNum(chosen.tripGold) + ' G ⇒ 共 ' + (chosen.goldNeeded == null ? '?' : fmtNum(chosen.goldNeeded)) + ' G'
+        + '（有 ' + fmtNum(gold) + '）· 折 ' + (chosen.perUnitGold == null ? '?' : fmtNum(chosen.perUnitGold)) + ' G/件 · 够 ' + trains + ' 次训练'
+        + (chosen.isHome ? ' ⇒ 就地买' : (res.canFly ? ' ⇒ 飞' : ' ⇒ 不飞（量不够摊机票）'))
+        + (skipLog.length ? '｜被跳过：' + skipLog.slice(0, 4).join('；') : '');
+      log(res.canFly || chosen.isHome ? 'ok' : 'info', 'BUY', '全球采购选国 ' + res.note);
+    } else {
+      res.note = '没有任何国家有货';
+      log('warn', 'BUY', '全球采购：' + res.note);
+    }
+    buyGlobalCache = { at: Date.now(), key: key, res: res };
+    scheduleRender();
+    return res;
+  }
+  // 逐张 offer 下单（走 P2X 执行器：深度闸门 + 写前重取 + 幂等 + 406 全停）
+  async function marketBuyOffers(itemId, q, want, opt) {
+    opt = opt || {};
+    var left = Number(want);
+    var res = { ok: false, want: Number(want), done: 0, offers: [], codes: [] };
+    if (!(left > 0)) return { ...res, ok: true, code: 'E_BUY_NO_WANT' };
+    var mo = await xmOffersOf(Number(opt.countryId) || Number((state.snapshot && state.snapshot.countryId) || 0), itemId, q);
+    if (!mo.ok || !mo.offers.length) return { ...res, code: 'E_BUY_NO_OFFER' };
+    var n = 0;
+    for (var i = 0; i < mo.offers.length && n < BUY_GLOBAL.maxBuysPerFly && left > 1e-9; i++) {
+      var o = mo.offers[i];
+      var take = Math.floor(Math.min(left, o.supply) * 1000) / 1000;
+      if (!(take > 0)) continue;
+      var pre = null;
+      try { var w0 = await readWalletNow(); pre = w0 && isFinite(Number(w0[String(mo.curId)])) ? Number(w0[String(mo.curId)]) : null; } catch (e0) { pre = null; }
+      var r = await P2X.buy({ offerId: o.id, amount: take, type: 'food', quality: String(q), itemId: Number(itemId), rate: o.value, preBalance: pre });
+      n++;
+      res.offers.push({ id: o.id, value: o.value, take: take, ok: !!r.ok, dryRun: !!r.dryRun, code: r.code || null, reason: r.reason || null });
+      if (r.dryRun) { res.dryRun = true; res.dryRunBody = r.body || null; break; }   // 预览只走第一张就去报告，别把 9 张都"试"一遍
+      if (r.ok && !r.dryRun) { res.done += take; left -= take; }
+      else if (r.code === 'PAUSED_406' || r.code === 'MASTER_OFF') { res.codes.push(r.code); break; }   // 406/总开关：立刻停手，别继续撞
+      else res.codes.push(r.code || 'E_BUY_ONE');
+      if (r.ok) await autoSleep(AUTO.STEP_MS || 600);
+    }
+    res.done = Math.round(res.done * 1000) / 1000;
+    res.ok = res.done >= Number(want) - 1e-6;
+    res.code = res.dryRun ? 'E_BUY_DRYRUN' : (res.ok ? 'E_BUY_OK' : (res.done > 0 ? 'E_BUY_PARTIAL' : (res.codes[0] || 'E_BUY_FAILED')));
+    if (res.dryRun) res.ok = false;   // 预览不当成功
+    log(res.ok ? 'ok' : 'warn', 'BUY', '下单收尾：买到 ' + fmtNum(res.done) + '/' + want + ' 件（' + res.offers.length + ' 张 offer 试过）' + (res.codes.length ? ' · 码 ' + res.codes.join('/') : ''));
+    return res;
+  }
+  // 一条龙：比价 → 飞 → 逐档换汇 → 逐张下单 → 回读
+  async function buyGlobalFly(itemId, q, needUnits, opt) {
+    opt = opt || {};
+    var need = Number(needUnits);
+    if (!isFinite(need) || need <= 0) need = 1;
+    var scan = opt.scan || await buyGlobalScan(itemId, q, need, { fresh: !!opt.fresh });
+    if (!scan.chosen) return { ok: false, code: scan.code || 'E_BUY_NO_CHOICE', scan: scan };
+    if (scan.buyLocal !== true && scan.canFly === false && !opt.force) return { ok: false, code: 'E_BUY_NOT_WORTH_FLY', scan: scan, note: scan.note };
+    var c = scan.chosen;
+    var here = Number((locInfo() || {}).countryId || (state.snapshot && state.snapshot.countryId) || 0);
+    var out = { ok: false, steps: [], scan: scan, country: c.name, countryId: c.id };
+    // ① 飞（不在那儿才飞；机票档按 cfg.p1.ticketQMin，tripPlanFor 已算过）
+    if (here !== c.id) {
+      var tp = await travelPlanTo(c.id);
+      // 2026-12-10：区间里没票 / 只剩低 Q 票时 plan 会报 E_TICKET_ONLY_LOWQ（低 Q 票耗能 40%/30%，不值得用），
+      //   原实现直接 return —— 跨国路径因此从来没跑通过（真机第一次飞俄罗斯就撞上这条）。
+      //   补一条：设置里勾了「自动买机票」就先买 1 张（courierBuyTickets 会做全球比价 + 必要时飞过去买），
+      //   买到了再重算 plan；没勾就如实报 E_TICKET_BUY_OFF。
+      if (!tp.ok && /^E_TICKET_|^E_TRAVEL_NO_TICKET/.test(String(tp.code || ''))) {
+        var tbuy = await courierBuyTickets(1, null, { destCountry: c.id });
+        out.steps.push({ step: 'ticket', ok: !!tbuy.ok, code: tbuy.code, where: tbuy.where || null, note: tbuy.note || null });
+        if (tbuy.ok) { ticketInvCache = { at: 0, map: null }; try { tp = await travelPlanTo(c.id); } catch (e2) { } }
+      }
+      if (!tp.ok || !tp.region || !tp.region.id) return { ...out, code: tp.code || 'E_TRAVEL_PLAN_FAIL', note: tp.note || '' };
+      var tr = await travelTo(tp.region.id, tp.ticket && tp.ticket.q);
+      out.steps.push({ step: 'travel', ok: tr.ok, code: tr.code, region: tp.region.name });
+      if (!tr.ok) return { ...out, code: tr.code || 'E_TRAVEL_FAIL' };
+      await autoSleep(1200);                          // 到岸后等快照稳定再读币种
+    } else {
+      out.steps.push({ step: 'travel', ok: true, code: 'E_TRAVEL_SKIP_ALREADY_THERE' });
+    }
+    // ② 复核（飞完价可能变了：重新读一次该国该档）
+    var mo = await xmOffersOf(c.id, itemId, q);
+    if (!mo.ok || !mo.offers.length) return { ...out, code: 'E_BUY_OFFER_GONE', note: '飞到之后该货已没了' };
+    var curb = Number(mo.curId || c.curId);
+    var ic = itemCostOf(mo.offers, need);
+    out.steps.push({ step: 'recheck', ok: true, unit: ic.bestUnit, localCost: ic.localCost, filled: ic.filled, curId: curb });
+    // ③ 逐档换汇（只用本币缺口，金币不够就少换）
+    var have = null;
+    try { var w = await readWalletNow(); have = w && isFinite(Number(w[String(curb)])) ? Number(w[String(curb)]) : 0; } catch (e) { have = 0; }
+    var gap = Math.max(0, Math.round((ic.localCost - have) * 1000) / 1000);
+    var fx = { ok: true, code: 'E_FX_SKIP_ENOUGH_LOCAL', gotLocal: 0, spentGold: 0 };
+    if (gap > 0) fx = await fxAcquireLocalTiers(curb, gap, { fresh: true });
+    out.steps.push({ step: 'fx', ok: !!fx.ok, code: fx.code, gap: gap, gotLocal: fx.gotLocal, spentGold: fx.spentGold, tiers: (fx.tiers || []).length });
+    var gotLocal = Math.max(0, (have || 0) + (fx.gotLocal || 0));
+    // ④ 钱只够买一部分 ⇒ 按钱封顶：能买几件买几件（Human：「钱不够就只买能买得起的数量」）
+    var buyQty = ic.filled;
+    if (ic.avgUnit && gotLocal / ic.avgUnit < buyQty) buyQty = Math.floor((gotLocal / ic.avgUnit) * 1000) / 1000;
+    buyQty = Math.min(buyQty, need);
+    if (!(buyQty > 0)) return { ...out, code: 'E_BUY_MONEY_SHORT', note: '换完本币也凑不够一件，放弃' };
+    var buy = await marketBuyOffers(itemId, q, buyQty, { countryId: c.id });
+    out.steps.push({ step: 'buy', ok: !!buy.ok, code: buy.code, done: buy.done, want: buyQty, offers: buy.offers });
+    // ⑤ 回读
+    var after = null;
+    try { var w2 = await readWalletNow(); after = w2; } catch (e) { after = null; }
+    var inv2 = null;
+    try { var inv = await apiInventory(); inv2 = inv; } catch (e) { inv2 = null; }
+    out.steps.push({ step: 'readback', wallet: after ? { gold: after['1'], local: after[String(curb)] } : null, inv: !!inv2 });
+    out.ok = !!buy.ok;
+    out.code = buy.ok ? 'E_BUY_FLY_OK' : (buy.code || 'E_BUY_FLY_PARTIAL');
+    out.bought = buy.done;
+    out.note = (scan.buyLocal ? '就地买 ' + c.name : '飞 ' + c.name) + '：换汇 ' + fmtNum(fx.spentGold || 0) + ' G（' + ((fx.tiers || []).length) + ' 档）→ 下单 ' + fmtNum(buy.done) + ' 件'
+      + (buy.dryRun ? '（dry-run：只预览，没真发下单）' : '')
+      + (out.ok ? '' : '（未达标）');
+    log(out.ok ? 'ok' : 'warn', 'BUY', '全球采购一条龙：' + out.note);
+    return out;
+  }
+  function buyGlobalReport(r) {
+    if (!r || !r.ok) return '没比成：' + (r && r.code || '?');
+    var lines = ['全球采购：item=' + r.itemId + ' Q' + r.q + ' 需 ' + r.need + ' 件 · 金币 ' + fmtNum(r.goldHave) + ' · 机票能耗 ' + fmtNum(r.tripGold) + ' G'];
+    for (var i = 0; i < Math.min(r.rows.length, 8); i++) {
+      var x = r.rows[i];
+      lines.push((i + 1) + '. ' + x.name + '（' + x.curName + '）单价 ' + fmtNum(x.unitLocal) + ' 本币 · 货值 ' + fmtNum(x.wantLocal)
+        + ' · 换汇 ' + (x.fxCostGold == null ? '?' : fmtNum(x.fxCostGold)) + ' G / ' + x.fxBookTiers + ' 档（跳 ' + x.fxSkipped + '）'
+        + ' · 合计 ' + (x.goldNeeded == null ? '?' : fmtNum(x.goldNeeded)) + ' G · ' + (x.perUnitGold == null ? '?' : fmtNum(x.perUnitGold)) + ' G/件'
+        + (x.isHome ? ' [本国]' : ''));
+    }
+    if (r.chosen) lines.push('→ 选 ' + r.chosen.name + (r.canFly ? ' ⇒ 飞' : ' ⇒ 不飞') + '（' + r.note + '）');
+    return lines.join('\n');
+  }
+
   // 每能量最便宜的有货面包档（Q5 常无货 → 退 Q4/Q3/Q2/Q1；能量 = 10×quality）
   async function energyPerGoldUnit(countryId, curId) {
     var best = null, bestQ = null;
@@ -3560,13 +4464,19 @@ function buildPurchaseRows(input) {
         //   兑换码送的 / 升级掉落的都一样。查不到同档价时退而用「任意档最低价」当代理，并在行里标 proxy。
         stock = Number(invTk[q]);
         ticketFromStock = true;
+        // 2026-12-10 修：原来只用**目的国**的票市来给「手上已有的票」估值。真机现状是目的国（俄罗斯）
+        //   根本没有机票挂单 ⇒ band 与代理价都算不出来 ⇒ ticketGold=null ⇒ 这一档不算候选 ⇒ plan 继续
+        //   报 E_TICKET_ONLY_LOWQ —— 于是「已经买好票、站也在机场」却永远飞不出去（跨国路径从没跑通过的真因）。
+        //   现在改成：先按「人当前所在国」的票市估值（那里才有挂单），再退目的国，两边都取不到价就按
+        //   沉没成本记 0 G 并标 sunk（票已经付过钱，这一趟不再额外掏金币）。
+        var hereId = Number((locInfo() || {}).countryId) || null;
         var tm = null;
-        try { tm = await ticketMktMap(countryId); } catch (e) { tm = null; }
+        try { tm = await ticketMktMap(hereId || countryId); } catch (e) { tm = null; }
         var band = (tm && tm[q]) ? Number(tm[q].value) : null;
         var bandCur = (tm && tm[q] && tm[q].curId) ? tm[q].curId : curId;
-        if (band == null && tm) {
+        if (band == null) {
           var lowest = null, lowestCur = curId;
-          for (var tq in tm) {
+          for (var tq in (tm || {})) {
             if (!Object.prototype.hasOwnProperty.call(tm, tq)) continue;
             var cv = Number(tm[tq].value);
             if (!isFinite(cv)) continue;
@@ -3574,15 +4484,29 @@ function buildPurchaseRows(input) {
           }
           if (lowest != null) { band = lowest; bandCur = lowestCur; ticketEst = 'proxy'; }
         }
+        if (band == null && hereId && countryId && String(hereId) !== String(countryId)) {
+          var tm2 = null;
+          try { tm2 = await ticketMktMap(countryId); } catch (e) { tm2 = null; }
+          var b2 = (tm2 && tm2[q]) ? Number(tm2[q].value) : null;
+          var c2 = (tm2 && tm2[q] && tm2[q].curId) ? tm2[q].curId : curId;
+          if (b2 == null && tm2) {
+            var lo2 = null, lo2cur = curId;
+            for (var tq2 in tm2) {
+              if (!Object.prototype.hasOwnProperty.call(tm2, tq2)) continue;
+              var cv2 = Number(tm2[tq2].value);
+              if (!isFinite(cv2)) continue;
+              if (lo2 == null || cv2 < lo2) { lo2 = cv2; lo2cur = tm2[tq2].curId || curId; }
+            }
+            if (lo2 != null) { b2 = lo2; c2 = lo2cur; ticketEst = 'proxy-dest'; }
+          }
+          if (b2 != null) { band = b2; bandCur = c2; }
+        }
         if (band != null) {
           ticketLocal = band;
           var tRate = await fxRateFor(bandCur);
           ticketGold = (tRate != null && isFinite(Number(tRate))) ? band * Number(tRate) : null;
-        } else {
-          ticketLocal = null;
-          ticketGold = null;
-          ticketEst = 'unknown';
         }
+        if (ticketGold == null) { ticketLocal = null; ticketGold = 0; ticketEst = ticketEst || 'sunk'; }
       }
       else if (countryId) {
         // 2026-12-06：按 quality 查（ticketMktMap 已按品名+quality 归好类），不再写死 item_id=14
@@ -4607,6 +5531,19 @@ function buildPurchaseRows(input) {
     }
     return best;
   }
+  // 2026-12-10：区间内「可以烧掉的那张票」选档。courierBuyTickets 里原本直接调 pickLegQ()，
+  //   但那个 pickLegQ 是另一个函数内部的局部函数（模块作用域里并不存在）——这条路径此前从没执行过
+  //   （要同时满足「勾了自动买机票」+「跨国买货要飞」），真机第一次走到就 ReferenceError。
+  //   这里补一个模块级版本；skipQ 用于跳过不能烧的货票档。
+  function ticketLegQ(map, skipQ) {
+    var qs = parseTicketQs();
+    for (var i = 0; i < qs.length; i++) {
+      var q = Number(qs[i]);
+      if (skipQ && Number(skipQ) === q) continue;
+      if (Number((map || {})[q] || 0) > 0) return q;
+    }
+    return null;
+  }
   async function courierBuyTickets(need, preferQ, ctx) {
     var opts = ctx || {};
     var out = { ok: false, code: 'E_TICKET_BUY_NOOP' };
@@ -4629,7 +5566,7 @@ function buildPurchaseRows(input) {
     //   而关键的点是训练不需要再本国，在哪都可以训练。」⇒ 手上只要还有 1 张区间内的票就敢飞过去买
     //   （飞过去烧掉那张，到了最便宜的地方立刻补足）。
     if (here != null && plan.countryId != null && String(plan.countryId) !== String(here) && spare >= 1) {
-      var fq = pickLegQ(invMap || {});
+      var fq = ticketLegQ(invMap || {});
       if (fq != null) {
         try {
           var tr = await travelTo(Number(plan.countryId), fq);
@@ -4774,36 +5711,6 @@ function buildPurchaseRows(input) {
     }
     return { ok: true, code: 'E_GOLD_MODE_RAN', mine: p, courier: c, bulk: bulk, boughtTk: boughtTk, didOne: didOne };
   }
-  // 2026-12-07：旧版赚金币渲染器。现行面板只走 renderGoldSec（见 applyView/renderGoldSec），
-  //            这里保留仅供对照历史文案，**不要再挂载到任何视图**（挂上去会出现两套渲染器）。
-  function goldHtml() {
-    if (!goldModeOn()) return '';
-    var p = state.goldMine || null;
-    var c = state.courier || null;
-    var cur = locInfo();
-    var rows = [];
-    rows.push('<div class="ecl-row"><span class="k">模式</span><span class="v ecl-sub">赚金币模式（挖金矿 + 快递；练级模式已停用）</span></div>');
-    var shiftTxt = mineShiftChoice() === 1 ? '只做 1 小时' : (mineShiftChoice() === 2 ? '只做 2 小时' : '自动择优');
-    rows.push('<div class="ecl-row"><span class="k">挖金矿</span><span class="v ecl-sub">' + esc(shiftTxt
-      + ' · 目标国 ' + esc(String((p && p.countryId) || cur.countryId || '—'))
-      + ' · 机票成本 ' + (p && p.trip && p.trip.ok ? (fmtNum(p.trip.totalGold) + ' G') : '未算')) + '</span></div>');
-    rows.push('<div class="ecl-row"><span class="k">快递任务</span><span class="v ecl-sub">'
-      + esc(c ? (c.err ? ('读不到：' + c.err) : (c.today + '/' + c.limit + ' 单 · 清单 ' + (c.rows.length) + ' 条 · 值得做 ' + (c.worthCount || 0) + ' 单'))
-        : '还没扫（进模式后自动扫）') + '</span></div>');
-    if (c && c.rows && c.rows.length) {
-      for (var i = 0; i < c.rows.length && i < 4; i++) {
-        var r = c.rows[i];
-        rows.push('<div class="ecl-row"><span class="v ecl-sub">' + esc(courierLine(r, i)) + '</span></div>');
-      }
-    }
-    // 2026-12-06 Human：这一行随「机票一次买齐」一起去掉（那个开关没有实际功能）
-    // 2026-12-06 用户口径：导购先不开放出去，面板只留「待开发」三个字；价格历史照旧在本地累积
-    rows.push('<div class="ecl-row"><span class="k">导购</span><span class="v ecl-sub">待开发</span></div>');
-    rows.push('<div class="ecl-row"><span class="actrow">'
-      + '<button data-act="goldRun" class="ecl-btn primary">算一次收益</button>'
-      + '<button data-act="goldSwitch" class="ecl-btn">切回练级模式</button></span></div>');
-    return '<div class="ecl-sec"><div class="ecl-h">赚金币模式</div>' + rows.join('') + '</div>';
-  }
   // 进游戏就自动兑换（每个账号一次；没选国家前不领，因为道具要落在账号上才有意义）
   async function promoAutoOnce() {
     if (cfg.ui && cfg.ui.promoAuto === false) return { ok: false, code: 'E_PROMO_AUTO_OFF' };
@@ -4933,8 +5840,30 @@ function buildPurchaseRows(input) {
     workState.status = d;
     return d;
   }
+  // 自己的国家 id：显式参数 > 快照 > state.region > 现场读 getuser（绝不猜 18）
+  async function workCountryId(explicit) {
+    if (explicit != null && Number(explicit) > 0) return Number(explicit);
+    var sn = state.snapshot || {};
+    if (sn.countryId != null && Number(sn.countryId) > 0) return Number(sn.countryId);
+    if (sn.country && sn.country.id != null && Number(sn.country.id) > 0) return Number(sn.country.id);
+    if (state.region && state.region.country && state.region.country.id != null) return Number(state.region.country.id);
+    try {
+      var d = await apiGetUser();
+      if (d && d.region && d.region.country && d.region.country.id != null) {
+        state.region = d.region;
+        return Number(d.region.country.id);
+      }
+      if (d && d.nationality && d.nationality.id != null) return Number(d.nationality.id);
+    } catch (e) { }
+    return 0;
+  }
   async function workOffers(countryId) {
-    var cid = countryId || (state.snapshot && state.snapshot.countryId) || 18;
+    var cid = await workCountryId(countryId);
+    if (!cid) {
+      log('warn', '工作', '读不到自己的国家（不猜 18：猜错会被服务端以「与招聘的公司不在同一国家」拒绝）');
+      workState.offers = [];
+      return [];
+    }
     var resp = await rawFetch(API + '/market/jobs/offers?country_id=' + encodeURIComponent(String(cid)) + '&filter=qualified&page=1', {
       method: 'GET', credentials: 'omit', cache: 'no-store',
       headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com' }
@@ -4943,7 +5872,13 @@ function buildPurchaseRows(input) {
     var dd = (j && j.data) || {};
     var list = Array.isArray(dd) ? dd : (dd.offers || []);
     // 只看能接的（blocking_reasons 为空）且还缺人的；按净工资排，同工资按质高优先
-    var ok = list.filter(function (o) { return (!o.blocking_reasons || !o.blocking_reasons.length) && !o.is_mine; });
+    // 服务端虽然按 country_id 过滤，但实测不能全信（2 号第一次就是拿到别国岗位才被拒）；有 country 字段就再卡一遍
+    var ok = list.filter(function (o) {
+      if (o.blocking_reasons && o.blocking_reasons.length) return false;
+      if (o.is_mine) return false;
+      if (o.country && o.country.id != null && Number(o.country.id) !== Number(cid)) return false;
+      return true;
+    });
     ok.sort(function (a, b) {
       var na = Number(a.net_value) || 0, nb = Number(b.net_value) || 0;
       if (nb !== na) return nb - na;
@@ -4951,6 +5886,14 @@ function buildPurchaseRows(input) {
     });
     workState.offers = ok;
     return ok;
+  }
+  async function workAcceptOnce(pick) {
+    var ar = await rawFetch(API + '/jobs/accept', {
+      method: 'POST', credentials: 'omit', cache: 'no-store',
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'offerid=' + encodeURIComponent(String(pick && pick.id))
+    });
+    return await ar.json();
   }
   async function workShift(opts) {
     opts = opts || {};
@@ -4970,12 +5913,16 @@ function buildPurchaseRows(input) {
         if (!cands.length) { log('warn', '工作', '本国没有可接的岗位'); return { ok: false, code: 'E_WORK_NO_OFFER' }; }
         var pick = cands[0];
         await ensureActivity();
-        var ar = await rawFetch(API + '/jobs/accept', {
-          method: 'POST', credentials: 'omit', cache: 'no-store',
-          headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: 'offerid=' + encodeURIComponent(String(pick.id))
-        });
-        var aj = await ar.json();
+        var aj = await workAcceptOnce(pick);
+        // 2026-12-09：国家口径不对时服务端会拒「不在同一国家」——刷新位置、按正确国家重挑一次（只重试一次）
+        if (Number(aj && aj.code) !== 200 && /(不在同一国家|same country|country)/i.test(String((aj && aj.description) || ''))) {
+          var cidFix = await workCountryId(0);
+          if (cidFix) {
+            log('warn', '工作', '接受岗位被拒（国家口径不符），按国 ' + cidFix + ' 重新挑岗');
+            var c2 = await workOffers(cidFix);
+            if (c2.length) { pick = c2[0]; aj = await workAcceptOnce(pick); }
+          }
+        }
         if (Number(aj && aj.code) !== 200) {
           log('warn', '工作', '接受岗位被拒：' + (aj && aj.description));
           return { ok: false, code: 'E_WORK_ACCEPT_FAILED', resp: aj };
@@ -8674,6 +9621,74 @@ function buildPurchaseRows(input) {
     AUTO.note = '';
     renderSafe();
   }
+  // 2026-12-09 Human 实测反馈：「等待期间面板数字不动，看着像死了」。
+  //   原因：原实现是 autoSleep(45 分钟) 一口气睡到点，中间不读数、不重渲染，面板停在进入等待那一刻。
+  //   做法：把「一口气睡」拆成 60s 分片，每片只读一次 /account/getuser 就地刷新数字。
+  //   三条硬约束（不许为了「动」而越界）：
+  //     ① 只读：等待态里任何写动作（吃面包/捐 Q1/训练）都不做 —— 那正是等不到东西的原因；
+  //     ② 间隔 ≥60s：/account/getuser 有限流，历史上曾把「超过限制」误判成吃面包失败；
+  //     ③ 心跳失败（限流/断网/406）不打断等待：退避后把剩下的一次睡完，绝不把「读不到」当成「等不到」。
+  var AUTO_WAIT_BEAT_MS = 60000;   // 等待心跳最小间隔（下限，不许更小：限流），见 autoWaitSleep
+  async function autoWaitBeat() {
+    var t0 = autoNow();
+    var gu = null;
+    try { gu = await apiGetUser(); } catch (e) {
+      return { ok: false, msg: (e && e.message) || autoErrorCode(e) || '读取失败' };
+    }
+    if (!gu) return { ok: false, msg: '空回包' };
+    var bars = gu.energy_bars || {};
+    var en = num(bars.energy, null), mx = num(bars.max_energy, null);
+    var fl = num(bars.food_limit, null), fm = num(bars.max_food_limit, null);
+    var regen = num(bars.food_next_regen_in, null);
+    if (en !== null) AUTO.lastEnergy = en;
+    if (mx !== null) AUTO.lastMaxEnergy = mx;
+    // 面板数字直接就地改快照（不重跑全量 probe：那会多打 4 个接口，还会在日志里写一堆「跳过」）
+    try {
+      if (state.snapshot) {
+        if (en !== null) state.snapshot.energy = en;
+        if (mx !== null) state.snapshot.maxEnergy = mx;
+        if (fl !== null) state.snapshot.food = fl;
+        if (fm !== null) state.snapshot.maxFood = fm;
+        state.snapshot.at = t0;   // 「更新于」跟着走，人才看得出来还活着
+      }
+    } catch (e2) { }
+    if (AUTO.waiting) {
+      AUTO.waiting.beatAt = t0;
+      AUTO.waiting.beats = (AUTO.waiting.beats || 0) + 1;
+      AUTO.waiting.energy = en; AUTO.waiting.food = fl;
+      AUTO.waiting.regenIn = regen;
+    }
+    renderSafe();
+    return { ok: true, energy: en, food: fl, regenIn: regen };
+  }
+  // 返回 { ok:true, beats } 或 { ok:false, code:'E_USER_STOP' }（用户中途点停止必须立刻退出等待）
+  async function autoWaitSleep(totalMs) {
+    var left = Math.max(0, totalMs | 0);
+    var beats = 0;
+    // 实测口子：AUTO.waitBeatMs 只在调试里改小（默认就是 60000 下限，产品路径不碰它）
+    var beatMs = Math.max(200, num(AUTO.waitBeatMs, AUTO_WAIT_BEAT_MS));
+    while (left > 0) {
+      if (!AUTO.running) return { ok: false, code: 'E_USER_STOP' };
+      var slice = Math.min(beatMs, left);
+      await autoSleep(slice);
+      left -= slice;
+      if (left <= 0) break;
+      var b = await autoWaitBeat();
+      beats++;
+      if (!b.ok) {
+        log('warn', 'AUTO', '等待心跳失败（' + b.msg + '）：不再重复读，剩余 ' + Math.round(left / 1000) + 's 一次等完');
+        await autoSleep(left);
+        left = 0;
+        break;
+      }
+      // 日志不必每分钟一条（45 分钟 45 行会刷屏）：面板每片都重渲染，日志每 3 片（约 3 分钟）报一次还可吃次数
+      if (beats % 3 === 0) {
+        log('info', 'AUTO', '等待中：体力 ' + (b.energy === null ? '?' : b.energy) + '、可吃次数 ' + (b.food === null ? '?' : b.food)
+          + '、剩余 ' + Math.round(left / 1000) + 's' + (b.regenIn !== null && b.regenIn > 0 ? '（下次恢复 ' + b.regenIn + 's 后）' : ''));
+      }
+    }
+    return { ok: true, beats: beats };
+  }
   // 仓库里还有没有能吃（Q2~Q5）的面包：医疗包耗尽时，只要还有面包，等食物次数回来就能继续练，
   //   所以那种情况也该「等待」而不是「停机」。读不到库存就返回 null（宁可不许等，也不要空等 45 分钟）。
   async function autoBreadCountNow() {
@@ -8791,7 +9806,10 @@ function buildPurchaseRows(input) {
     E_BREAD_NO_EDIBLE_IN_RANGE: ['设置里那几档面包库存都是 0', '放宽「吃面包顺序」的档位，或在「购买用来吃的面包」里换档'],
     E_BREAD_GAP_TOO_SMALL: ['体力缺口太小，按规则不值得吃一口', '正常现象：等体力掉下去自然会吃；想更积极就把「吃面包顺序」往下放'],
     E_MAX_LEVEL: ['到等级上限了，服务端不再给经验', '不是故障，可以停在这里；等上限放开或换号'],
+    E_NO_ENERGY_SERVER: ['服务端说「您没有足够的能量来执行此操作」：这一轮补给没跟上（面包吃完/没买到/次数用完），不是断网', '看上面「补给/补货」那几行：买面包被拒的原因是什么（币不够、P2 闸门、市场没货）；改好再点「开始」，或等食物次数自然恢复'],
     E_NET_ERROR: ['网络/代理断了，请求没到服务器', '检查 VPN/代理通不通，刷新页面再点「开始」'],
+    E_MASTER_OFF: ['总开关还没打开：脚本自己把关，一个请求都不发（跟 VPN/网络没关系）', '先把面板顶上的「全自动」总开关拨开，再点「开始」'],
+    E_FETCH_BLOCKED: ['这一条接口被浏览器拦下了：服务端报错（5xx）时没带跨域头，浏览器一律只显示 Failed to fetch（跟 VPN 通不通无关）', '看「日志」里前一条 warn 是哪个路径；同一条路径连续失败就先别点开始、刷新页面等几分钟；出口 IP 自检是通的就不用动节点'],
     E_UI_NO_REQUEST: ['点页面按钮没发出请求，退回接口也没成功', '刷新页面重进再点「开始」；反复出现就导出日志发我'],
     E_UI_NO_BUTTON: ['页面上找不到对应按钮（页面结构可能变了）', '刷新页面重进；仍不行就导出日志发我'],
     E_STOPPED_BY_USER: ['你自己点的停止', '点「开始」就继续'],
@@ -9256,7 +10274,19 @@ function buildPurchaseRows(input) {
         log('warn', 'AUTO', '面包补货换汇没成：' + String((eFx && eFx.message) || eFx));
       }
     }
-    var r = await p2xBuy({ type: mkt.itemId, itemId: mkt.itemId, quality: q, rate: mkt.price, amount: n, offerId: String(mkt.offer.id), preBalance: null });
+    var r = null;
+    if (AUTO.running && !(cfg.p1 && cfg.p1.supplyBuyOff === true)) {
+      try {
+        var sj = await autoSupplyWrite('/market/buy', { offerid: String(mkt.offer.id), amount: String(n), scope: (cfg.p2x && cfg.p2x.scope) || 'self' });
+        r = { ok: true, code: 'E_AUTO_SUPPLY_OK', resp: sj };
+        log('info', 'AUTO', '补给下单走 AUTO 专用写口（不受 P2 模块 / p2x live 闸门约束）');
+      } catch (eAS) {
+        r = { ok: false, code: autoErrorCode(eAS) || 'E_SUPPLY_WRITE_FAIL', reason: String((eAS && eAS.message) || eAS) };
+        AUTO.supplyFailures = (Number(AUTO.supplyFailures) || 0) + 1;
+      }
+    } else {
+      r = await p2xBuy({ type: mkt.itemId, itemId: mkt.itemId, quality: q, rate: mkt.price, amount: n, offerId: String(mkt.offer.id), preBalance: null });
+    }
     if (r && r.ok) {
       AUTO.breadBuyFails = 0;
       log('ok', 'AUTO', '面包补货：买了 Q' + q + ' ×' + n + '（单价 ' + fmtNum(mkt.price) + ' '
@@ -9354,6 +10384,18 @@ function buildPurchaseRows(input) {
 
   function autoErrorCode(e) {
     try {
+      var msg1 = String((e && (e.apiMsg || e.message)) || '');
+      if (/总开关已关闭/.test(msg1)) return 'E_MASTER_OFF';   // 闸门自己拦的，不是断网（sc=0 会被误判成 E_NET_ERROR）
+    } catch (eM) { }
+    try {
+      var msgF = String((e && (e.apiMsg || e.message)) || '');
+      // 2026-12-09 2 号实测：/market/get 在没入籍时服务端 500 且不带 CORS 头 → 浏览器只报 Failed to fetch，
+      // 而同一时刻出口 IP 自检是通的。判据只认「30s 内还有别的接口 200」：真断网时一个都不会成功。
+      // 注意：这里不能用 `net` —— 它只是 apiRead 内部的局部变量；只有 state.net 是全局可读的引用。
+      var nk = state.net && state.net.lastOkAt;
+      if (/网络失败/.test(msgF) && nk && (Date.now() - nk) < 30000) return 'E_FETCH_BLOCKED';
+    } catch (eF) { }
+    try {
       var msg0 = String((e && (e.apiMsg || e.message)) || '');
       if (/IP\s*is\s*blocked|IP.*blocked/i.test(msg0)) {
         vpnRotate('游戏说 IP 被拦').catch(function () { });
@@ -9364,6 +10406,10 @@ function buildPurchaseRows(input) {
     if (sc === 401) return 'E_TOKEN_EXPIRED_401';
     if (sc === 403) return 'E_FORBIDDEN_403';
     if (sc === 429) return 'E_RATE_LIMITED_429';
+    try {
+      var msgE = String((e && (e.apiMsg || e.message)) || '');
+      if (/(没有足够的能量|not enough energy)/i.test(msgE)) return 'E_NO_ENERGY_SERVER';
+    } catch (eNE) { }
     if (sc === 400 || sc === 422) return 'E_VALIDATION';
     if (sc === 0) return 'E_NET_ERROR';
     return 'E_API_' + sc;
@@ -9592,7 +10638,13 @@ function buildPurchaseRows(input) {
       }
       // 开关关着（E_BREAD_EAT_OFF）按规格「不写日志」；其余原因都留一行，说明为什么这一档没吃
       if (!(eatPlan.code === 'E_BREAD_EAT_OFF')) {
-        var eatWhy = (eatPlan.ok && eatPlan.eat) ? 'food_limit/每日道具不足' : (eatPlan.code + (eatPlan.note ? '（' + eatPlan.note + '）' : ''));
+        // 措辞（2026-12-09 Human 反馈「面板说还有 1 次却不吃」）：不要两个原因合成一句，
+        //   直接报实测值 —— 可吃次数 0 与每日道具用完是两件事，混写会让人以为脚本算错了。
+        var eatWhy = (eatPlan.ok && eatPlan.eat)
+          ? ('可吃次数 ' + bars.foodLimit + '/' + bars.foodLimitMax
+            + (isFinite(bars.itemLeft) ? ('、每日道具 ' + bars.itemLeft + '/' + (isFinite(bars.itemMax) ? bars.itemMax : '?')) : '')
+            + ' 不足')
+          : (eatPlan.code + (eatPlan.note ? '（' + eatPlan.note + '）' : ''));
         log('info', 'AUTO', '面包这一档没吃：' + eatWhy + '；降到医疗包');
       }
     }
@@ -9682,7 +10734,10 @@ function buildPurchaseRows(input) {
     AUTO.lastSoftStop = '';  // 2026-12-06 每轮开头清掉上一次的软停原因
           AUTO.flew = false;       // 2026-12-06 自动飞：每轮最多飞一趟
     AUTO.writes = 0;         // 写请求计数每轮清零
+    AUTO.supplyWrites = 0;   // 2026-12-09：AUTO 专用补给写口每轮清零（预算 cfg.p1.supplyBuyBudget，默认 3）
+    AUTO.supplyFailures = 0;
     AUTO.donateRefillTried = false;
+    AUTO.fetchBlockRetries = 0;   // 2026-12-09：单接口被拦的重试计数每轮清零
     // 2026-12-09：自动过验证的计数每轮不清零（只在人点「开始」/autoToggle 时清零），
     // 否则 406 → 自动过 → 再 406 会变成无限重试。
     if (typeof AUTO.heal406 !== 'number') AUTO.heal406 = 0;
@@ -9953,8 +11008,13 @@ function buildPurchaseRows(input) {
               var waitMs2 = autoSupplyWaitMs(gu);
               autoWaitBegin(refCode, waitWhy, waitMs2);
               log('info', 'AUTO', '进入等待：' + ((ref && ref.note) || refCode) + '；' + waitWhy + '，预计 ' + autoClockText(waitMs2) + ' 自动继续（脚本仍在运行，不用点「开始」）');
-              await autoSleep(waitMs2);
+              // 2026-12-09：等待不再是「黑箱睡 45 分钟」—— 分片心跳让面板数字与倒计时一直动（见 autoWaitSleep）
+              var waitRes = await autoWaitSleep(waitMs2);
               autoWaitEnd();
+              if (waitRes && waitRes.code === 'E_USER_STOP') {
+                log('warn', 'AUTO', '等待期间用户点了停止：本轮立即结束（不占着循环）');
+                return autoStop('', '用户停止（等待食物次数期间）');
+              }
               log('ok', 'AUTO', '等待结束（应该已经回了一次次数）：继续练级');
               AUTO.restockTries = 0;
               try { gu = await apiGetUser(); } catch (eWait2) { }
@@ -10019,6 +11079,14 @@ function buildPurchaseRows(input) {
           await autoSleep(1600);
           try { return await autoRunOnce(); } catch (eHb1) { }
         }
+      }
+      // 2026-12-09 2 号实测：某一条接口被浏览器拦下，不该等于「整批练级结束」。整轮里只有这一条挂了，
+      // 就等 5 秒重来，最多 3 次；3 次都栽在同一条上才收尾（还是这个码，不再说 VPN 断）。
+      if (codeAll === 'E_FETCH_BLOCKED' && (AUTO.fetchBlockRetries || 0) < 3) {
+        AUTO.fetchBlockRetries = (AUTO.fetchBlockRetries || 0) + 1;
+        log('warn', 'AUTO', '这条接口被浏览器拦下了（第 ' + AUTO.fetchBlockRetries + '/3 次重试）：' + ((e && e.message) || ''));
+        await autoSleep(5000);
+        try { return await autoRunOnce(); } catch (eFb) { }
       }
       return autoStop(codeAll, (e && e.message) || String(e));
     } finally {
@@ -10102,6 +11170,13 @@ function buildPurchaseRows(input) {
     if (AUTO.running) {
       autoStop('E_STOPPED_BY_USER', '人工停止');
       return { ok: true, code: 'E_STOPPED_BY_USER' };
+    }
+    // 2026-12-09：总开关没开时启动，所有请求都会被 apiRead 自己的闸门挡掉（sc=0 → 旧逻辑误报「网络断了」）。
+    // 这里先兜一层：直接把话说清，别启动，也不要给出假的断网结论。
+    if (!cfg.master) {
+      log('err', 'AUTO', '已停止：总开关还没打开，脚本一个请求都不发（跟 VPN/网络无关）');
+      log('warn', 'AUTO', '怎么办：先把面板顶上的「全自动」总开关拨开，再点「开始」');
+      return { ok: false, code: 'E_MASTER_OFF' };
     }
     // 2026-12-09：人点「开始」= 重新发牌，自动过验证的计数从 0 起（自动续跑不清零，避免风控反复弹时无限试）
     AUTO.heal406 = 0;
@@ -10290,6 +11365,9 @@ function buildPurchaseRows(input) {
     if (cfg.autoRefreshSec > 0) {
       setInterval(function () { if (!pauseIfNeeded()) probe('定时').catch(function () {}); }, cfg.autoRefreshSec * 1000);
     }
+
+    // 2026-12-09：教程自动做到一半被页面切换打断时，新文档起来后自己接着做（见 tutAutoKick）
+    try { tutAutoKick(); } catch (e) { log('warn', '教程', '续跑钩子失败：' + String((e && e.message) || e)); }
 
     // 页面路由变化（SPA）后补一次巡检
     try {
@@ -11530,6 +12608,37 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     return entry;
   }
 
+  // 2026-12-09 2 号实测：一键流程「捐面包断货 → 先补 Q1」被 P2 模块 / p2x.live 两层闸门挡住，补货一直失败，
+  //   最后一轮以「您没有足够的能量来执行此操作」收尾 —— 看起来像用户配置错，其实是自动补给被自己的 UI 闸门挡死。
+  //   P2 那两层是「人手动在面板上买/卖」的授权层；AUTO 自己跑（人点了「开始」= 本轮授权）需要一条只给 AUTO 用的写口。
+  //   仍然受：总开关、暂停、风控锁、登录态、单轮补给写预算（cfg.p1.supplyBuyBudget，默认 3 笔）。
+  var AUTO_SUPPLY_BUDGET_DEFAULT = 3;
+  function autoSupplyWritesLeft() {
+    var cap = num(cfg.p1 && cfg.p1.supplyBuyBudget, AUTO_SUPPLY_BUDGET_DEFAULT);
+    if (!(cap > 0)) cap = AUTO_SUPPLY_BUDGET_DEFAULT;
+    return cap - (Number(AUTO.supplyWrites) || 0);
+  }
+  async function autoSupplyWrite(pathname, formObj) {
+    var base = String(pathname).split('?')[0];
+    var spec = WRITE_SPEC_P2[base];
+    if (!spec) throw new Error('AUTO 补给未开放该写接口：' + base);
+    if (!cfg.master) throw new Error('总开关已关闭，不发请求');
+    if (state.paused) throw new Error('已暂停：' + (state.pauseReason || '待人工确认'));
+    if (state.net.locked && Date.now() < state.net.lockUntil) throw new Error('风控锁生效中，拒绝写请求');
+    if (autoSupplyWritesLeft() <= 0) throw new Error('本轮补给写预算用完（' + num(cfg.p1 && cfg.p1.supplyBuyBudget, AUTO_SUPPLY_BUDGET_DEFAULT) + ' 笔）');
+    if (!state.token) scanStorageForToken();
+    if (!state.token) throw new Error('未捕获到登录态');
+    var parts = [];
+    Object.keys(formObj || {}).forEach(function (k) { parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(formObj[k] == null ? '' : formObj[k]))); });
+    var resp = await rawFetch(API + base, {
+      method: 'POST', credentials: 'omit', cache: 'no-store', body: parts.join('&'),
+      headers: { 'Authorization': state.token, 'Accept': 'application/json', 'Origin': 'https://app.eclesiar.com', 'Content-Type': 'application/x-www-form-urlencoded' }
+    });
+    var j = await resp.json();
+    if (Number(j && j.code) !== 200) throw new Error('补给写被拒：' + ((j && j.description) || ('code ' + (j && j.code))));
+    AUTO.supplyWrites = (Number(AUTO.supplyWrites) || 0) + 1;
+    return j;
+  }
   function assertMarketWrite(pathname, method) {
     var base = String(pathname).split('?')[0];
     var spec = WRITE_SPEC_P2[base];
@@ -12432,7 +13541,16 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
     war: { summary: warSummary, list: warList, gate: warGate, fight: warFight, create: warNew, weapons: warWeapons, pick: warPickWeapon, dm: WAR_WEAPON_DM, questPlan: warQuestPlan },
     // 2026-12-08 导购（倒卖）：入口、扫价、判买/判卖、机票选择与下单、日志
     guide: { enter: guideEnter, scan: guideScanTick, hist: guideHistOf, buyJudge: guideBuyJudge, sellJudge: guideSellJudge, sum: function () { return guideCfg().sum; }, stash: function () { return (guideCfg().stash || []); }, log: glogArr, logText: function () { return glogArr().map(function (x) { return x.msg; }).join('\n'); }, ladder: guideTicketLadder, pickTicket: guidePickTicket, buyTicket: guideBuyTicket, offers: guideOffers, vat: guideVatOf, spread: guideSpread },
-    tut: { info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget, auto: tutAuto, step: tutAutoStep },  // 2026-12-08：auto/step 真机实测后加的（教程两段 8+11 步）
+    tut: {
+      info: tutInfo, next: tutAdvance, skip: tutSkip, target: tutPulseTarget, auto: tutAuto, step: tutAutoStep,
+      // 2026-12-09：卡住排查用——last() 是上一次 auto 的结论，trace() 是逐步动作（含卡住时的浮层快照）
+      last: function () { return AUTO.tutLast || null; },
+      trace: function () { return TUT_TRACE.slice(); },
+      overlays: tutOverlays,
+      flag: tutAutoFlagGet,
+      kick: tutAutoKick,
+      confirmBtn: function () { var b = tutConfirmBtn(); return b ? String(b.innerText || b.getAttribute('aria-label') || '').trim() : null; }
+    },  // 2026-12-08：auto/step 真机实测后加的（教程两段 8+11 步）
       restock: { fly: restockCrossCountryProbe, guard: autoRestockGuard },
     // 2026-12-06：训练走「点页面按钮」的入口，调试与面板都能单独调用并看计数
     trainWrite: trainWrite,
@@ -12446,10 +13564,21 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       closed: function (t) { return authGateClosed(t || state.token); },
       windowMs: function () { return cfg.authGateMs || 900000; }
     },
-    auto: { state: AUTO, run: autoRunOnce, toggle: autoToggle, refill: autoRefill, refillOnce: autoRefillOnce, breadRestock: breadRestockOnce, breadMarket: breadMarketRead, breadNeed: breadNeedCount, beat: autoBeat, claim: autoClaimQuests, bars: autoBars, sess: autoSessionBearer, count: autoCountItem, finish: autoFinish, errorCode: autoErrorCode, trainSummary: autoTrainSummary, donation: autoDonationPlan, allocate: autoAllocateEndurance, allocSnapshot: autoAllocSnapshot, supply: { table: autoSupplyTable, count: autoSupplyCount, sources: AUTO.ENERGY_SOURCES } },
+    auto: { state: AUTO, run: autoRunOnce, toggle: autoToggle, refill: autoRefill, refillOnce: autoRefillOnce, breadRestock: breadRestockOnce, breadMarket: breadMarketRead, breadNeed: breadNeedCount, supplyWrite: autoSupplyWrite, supplyLeft: autoSupplyWritesLeft, beat: autoBeat, claim: autoClaimQuests, bars: autoBars, sess: autoSessionBearer, count: autoCountItem, finish: autoFinish, errorCode: autoErrorCode, trainSummary: autoTrainSummary, donation: autoDonationPlan, allocate: autoAllocateEndurance, allocSnapshot: autoAllocSnapshot, supply: { table: autoSupplyTable, count: autoSupplyCount, sources: AUTO.ENERGY_SOURCES },
+      // 2026-12-09 等待态心跳：等待期间面板要一直动（每 60s 只读刷新数字）。这里挂出来专供实测
+      //（真跑要等食物次数用光，用 wait.beat 直接验读数与渲染，wait.sleep 验分片与停止响应）
+      wait: { begin: autoWaitBegin, end: autoWaitEnd, beat: autoWaitBeat, sleep: autoWaitSleep, waitMs: autoSupplyWaitMs, defaultBeatMs: AUTO_WAIT_BEAT_MS } },
     procure: { rows: buildPurchaseRows, sources: buildSourceRows, execRows: buildExecRows, exec: planExecutor, input: procureInput, gates: EXEC_GATES },
     supply: { compute: supplyBudgetCompute, plan: function () { return state.supply || null; }, eatOrder: eatOrderQs, price: marketMinPrice, buy: autoSupplyBuy },
     fx: { rateFor: fxRateFor, ensureLocal: fxEnsureLocal, cache: fxCache, ticketPct: TICKET_ENERGY_PCT },
+    // 2026-12-10 缺货全球采购（Human 定稿口径）：逐档换汇、连续可信段、需求推算、比价、一条龙
+    buy: {
+      scan: buyGlobalScan, fly: buyGlobalFly, report: buyGlobalReport, need: donationNeedNow, choose: buyGlobalChoose,
+      book: fxBookRows, cost: fxBookCostOf, seg: fxTrustedSeg, acquire: fxAcquireLocalTiers,
+      offers: xmOffersOf, itemCost: itemCostOf, marketBuy: marketBuyOffers,
+      cache: function () { return buyGlobalCache; }, reset: function () { buyGlobalCache = { at: 0, key: '', res: null }; fxBookCache = { at: {}, rows: {}, last: null }; },
+      limits: BUY_GLOBAL
+    },
     xm: { compare: xmCompare, fresh: xmCompareFresh, min: xmMinOffer, countries: xmCountries, verify: xmVerifyBeforeBuy, cache: xmCache },
     ticket: { plan: tripPlanFor, qs: parseTicketQs, energyPerGold: energyPerGoldUnit },
     quests: { scan: questScan, goal: questGoal, wants: questWants },
