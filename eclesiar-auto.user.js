@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.61
+// @version      0.6.62
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.61';
+  var VERSION = '0.6.62';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5467,6 +5467,8 @@ function buildPurchaseRows(input) {
       var perDay0 = Number(lim0.per_day || 20) || 20;
       if (today0 >= perDay0) {
         state.courier = { today: today0, limit: perDay0, rows: [], worthCount: 0, code: 'E_COURIER_DAILY_LIMIT' };
+        // 2026-12-10：上限落盘（带日期）。否则每次刷新页面后的第一轮又会跑一遍任务表 + 53 国汇率。
+        try { rawSet(keyFor('ccap'), { day: new Date().toDateString(), today: today0, limit: perDay0 }); } catch (e) { }
         return { ok: false, code: 'E_COURIER_DAILY_LIMIT', today: today0, limit: perDay0, rows: [], worthCount: 0, note: '今日快递已满 ' + today0 + '/' + perDay0 + ' 单，明天再跑' };
       }
       // 2026-12-06 真实形状（真机 /courier/mission）：data={enabled,state,limits:{delivered_today,per_day,declines_left},mission:{id,item:{id,quality,type,name},quantity,origin:{country_id,name},destination:{country_id,name},payment,ticket:{quality,gold},estimate:{cost_gold,profit_gold,unit_cc,gold_per_cc},can_accept}}
@@ -5789,6 +5791,16 @@ function buildPurchaseRows(input) {
         //   （日志里一串「汇率可疑 currency=4x」就是这么来的），纯噪声。上一轮已确认「今日已满」就直接短路。
         var capKnown = false;
         try { capKnown = !!(state.courier && state.courier.code === 'E_COURIER_DAILY_LIMIT'); } catch (e0) { capKnown = false; }
+        if (!capKnown) {
+          // 2026-12-10：刷新后的第一轮从盘上读「今天已满」，省掉那一次任务表 + 53 国汇率扫描
+          try {
+            var ccap0 = rawGet(keyFor('ccap'));
+            if (ccap0 && ccap0.day === new Date().toDateString() && Number(ccap0.today || 0) >= Number(ccap0.limit || 20)) {
+              capKnown = true;
+              state.courier = { today: Number(ccap0.today) || 0, limit: Number(ccap0.limit) || 20, rows: [], worthCount: 0, code: 'E_COURIER_DAILY_LIMIT', fromStore: true };
+            }
+          } catch (e0) { }
+        }
         var qc = { want: false };
         if (!capKnown) { try { qc = await questWants('courier'); } catch (e0) { qc = { want: false }; } }
         var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running && !capKnown;
