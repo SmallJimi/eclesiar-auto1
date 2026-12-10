@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.50
+// @version      0.6.51
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.50';
+  var VERSION = '0.6.51';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -3905,8 +3905,29 @@ function buildPurchaseRows(input) {
     flyMinTrain: 10,        // 一趟至少够 10 次训练
     scanConcurrency: 6,
     maxBuysPerFly: 20,      // 一趟最多下 20 张 offer（防手滑扫光整段、也防把价格买上去）
-    fxMaxTiers: 8           // 换汇最多吃 8 档
+    fxMaxTiers: 8,           // 换汇最多吃 8 档
+    // 2026-12-10 真机踩到：排名第一便宜的 Russia 有**禁运**（下单回包 reason「There is an active embargo
+    //   blocking this action.」），机票+换汇已经花掉了，一件都买不到。禁运是事件态的、API 也没提供只读判据
+    //   （market/get 只给 offers + canBuy，而 canBuy=false 对所有「非当前所在国」恒成立，不能当禁运用），
+    //   所以只能实测踩到后拉黑一段时间，避免下一次再白飞。
+    embargoTtlMs: 6 * 3600 * 1000
   };
+  function buyBlockedGet() {
+    try {
+      var o = JSON.parse(localStorage.getItem(keyFor('buyBlocked')) || '{}') || {};
+      var now = Date.now(), k;
+      for (k in o) { if (o.hasOwnProperty(k) && !(Number(o[k]) > now)) delete o[k]; }
+      return o;
+    } catch (e) { return {}; }
+  }
+  function buyBlockedSet(cid, ms) {
+    try {
+      var o = buyBlockedGet();
+      o[String(cid)] = Date.now() + (Number(ms) || BUY_GLOBAL.embargoTtlMs);
+      localStorage.setItem(keyFor('buyBlocked'), JSON.stringify(o));
+      return true;
+    } catch (e) { return false; }
+  }
   var fxBookCache = { at: {}, rows: {}, last: null };
   var buyGlobalCache = { at: 0, key: '', res: null };
 
@@ -4141,11 +4162,12 @@ function buildPurchaseRows(input) {
   function buyGlobalChoose(rows, need, opt) {
     rows = rows || []; opt = opt || {};
     var homeRow = null;
-    for (var h = 0; h < rows.length; h++) { if (rows[h].isHome && rows[h].itemFilled >= need) { homeRow = rows[h]; break; } }
+    for (var h = 0; h < rows.length; h++) { if (rows[h] && !rows[h].blocked && rows[h].isHome && rows[h].itemFilled >= need) { homeRow = rows[h]; break; } }
     var homeUnit = (homeRow && homeRow.perUnitGold != null) ? homeRow.perUnitGold : null;
     var pick = null, pickPartial = null, pickWhy = '', skipLog = [];
     for (var m = 0; m < rows.length; m++) {
       var r = rows[m];
+      if (r && r.blocked) { skipLog.push(r.name + ' 禁运(实测拉黑中)'); continue; }
       if (!pickPartial && r.itemFilled > 0) pickPartial = r;
       if (!(r.itemFilled >= need)) { skipLog.push(r.name + ' 供量不足 ' + r.itemFilled + '<' + need); continue; }
       if (!r.fxOk) { skipLog.push(r.name + ' 换汇凑不满'); continue; }
@@ -4176,6 +4198,7 @@ function buildPurchaseRows(input) {
     //   空的时候「本国」根本认不出来 —— 真机就出现过 Poland 被判成「非本国」，比价基准整体失效。
     var homeCid = Number((locInfo() || {}).countryId || (state.snapshot && state.snapshot.countryId) || 0);
     var rows = [];
+    var blockedMap = buyBlockedGet();
     // 单国建行：抽出来是为了「本国行缺失时能单独重试一次」——本国是比价基准，它掉了整张排名都不作数
     async function rowOf(c) {
       var mo = await xmOffersOf(c.id, itemId, q);
@@ -4201,7 +4224,8 @@ function buildPurchaseRows(input) {
           goldNeeded: total, goldHave: gold,
           affordable: total == null || gold == null ? null : gold >= total,
           perUnitGold: (total != null && ic.filled > 0) ? (total / ic.filled) : null,
-          tripGold: tripGold
+          tripGold: tripGold,
+          blocked: !!blockedMap[String(c.id)]
         };
     }
     for (var i = 0; i < cs.length; i += BUY_GLOBAL.scanConcurrency) {
@@ -4277,7 +4301,7 @@ function buildPurchaseRows(input) {
   async function marketBuyOffers(itemId, q, want, opt) {
     opt = opt || {};
     var left = Number(want);
-    var res = { ok: false, want: Number(want), done: 0, offers: [], codes: [] };
+    var res = { ok: false, want: Number(want), done: 0, offers: [], codes: [], embargo: false };
     if (!(left > 0)) return { ...res, ok: true, code: 'E_BUY_NO_WANT' };
     var mo = await xmOffersOf(Number(opt.countryId) || Number((state.snapshot && state.snapshot.countryId) || 0), itemId, q);
     if (!mo.ok || !mo.offers.length) return { ...res, code: 'E_BUY_NO_OFFER' };
@@ -4298,6 +4322,7 @@ function buildPurchaseRows(input) {
       if (r.ok) await autoSleep(AUTO.STEP_MS || 600);
     }
     res.done = Math.round(res.done * 1000) / 1000;
+    res.embargo = res.offers.some(function (x) { return /embargo/i.test(String((x && x.reason) || '')); });
     res.ok = res.done >= Number(want) - 1e-6;
     res.code = res.dryRun ? 'E_BUY_DRYRUN' : (res.ok ? 'E_BUY_OK' : (res.done > 0 ? 'E_BUY_PARTIAL' : (res.codes[0] || 'E_BUY_FAILED')));
     if (res.dryRun) res.ok = false;   // 预览不当成功
@@ -4362,6 +4387,17 @@ function buildPurchaseRows(input) {
     var inv2 = null;
     try { var inv = await apiInventory(); inv2 = inv; } catch (e) { inv2 = null; }
     out.steps.push({ step: 'readback', wallet: after ? { gold: after['1'], local: after[String(curb)] } : null, inv: !!inv2 });
+    if (buy.embargo) {
+      // 禁运：票和换汇已经花掉，货一件没拿到 ⇒ 拉黑该国 6 小时，让下次比价直接跳过它（不再白飞）
+      buyBlockedSet(c.id);
+      out.steps.push({ step: 'embargo', ok: false, code: 'E_BUY_EMBARGO', countryId: c.id });
+      out.ok = false;
+      out.code = 'E_BUY_EMBARGO';
+      out.bought = buy.done;
+      out.note = (scan.buyLocal ? '就地买 ' + c.name : '飞 ' + c.name) + '：下单被禁运拦下（机票/换汇已花掉），已拉黑 6 小时不再飞';
+      log('warn', 'BUY', '全球采购：' + out.note);
+      return out;
+    }
     out.ok = !!buy.ok;
     out.code = buy.ok ? 'E_BUY_FLY_OK' : (buy.code || 'E_BUY_FLY_PARTIAL');
     out.bought = buy.done;
