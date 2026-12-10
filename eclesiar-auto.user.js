@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.60
+// @version      0.6.61
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.60';
+  var VERSION = '0.6.61';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5783,11 +5783,15 @@ function buildPurchaseRows(input) {
       }
       goldTickRunning = true;
       try {
-        var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running;
         // 2026-12-08 任务驱动（questDriven 默认关）：任务要「配送」时，即使快递开关没开也跑一单，
         //   跑够次数（need 归零）自动停 —— 与「不为跑快递而跑快递」同一个口径。
+        // 2026-12-10 真机：跑到 20/20 之后，questWants('courier') 每轮还要扫任务表并连带 53 国汇率
+        //   （日志里一串「汇率可疑 currency=4x」就是这么来的），纯噪声。上一轮已确认「今日已满」就直接短路。
+        var capKnown = false;
+        try { capKnown = !!(state.courier && state.courier.code === 'E_COURIER_DAILY_LIMIT'); } catch (e0) { capKnown = false; }
         var qc = { want: false };
-        try { qc = await questWants('courier'); } catch (e0) { qc = { want: false }; }
+        if (!capKnown) { try { qc = await questWants('courier'); } catch (e0) { qc = { want: false }; } }
+        var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running && !capKnown;
         if (!wantRun && qc.want && goldModeOn() && !AUTO.running) {
           wantRun = true;
           AUTO.goldQuestWhy = qc.why;
@@ -5799,6 +5803,7 @@ function buildPurchaseRows(input) {
           if (!goldModeOn()) why = '当前是练级模式（赚金币功能只在赚金币模式下跑，点左侧「赚金币模式」才动）';
           else if (!(cfg.ui && cfg.ui.autoCourier === true)) why = '快递开关是关着的';
           else if (AUTO.running) why = '练级模式正在跑（两个模式二选一：先停练级再跑这个）';
+          else if (capKnown) why = '今日快递已满 ' + ((state.courier && state.courier.today) || 0) + '/' + ((state.courier && state.courier.limit) || 20) + ' 单，等明天（这一轮不扫票、不接单）';
           if (why && AUTO.goldIdleWhy !== why) { AUTO.goldIdleWhy = why; log('info', '赚金币', '自动循环这轮没动：' + why); }
         }
       } catch (e) {
