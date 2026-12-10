@@ -1,10 +1,10 @@
 {
-  "version": "0.6.56",
+  "version": "0.6.58",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 863833,
-  "sha256": "37e85878943122958871507154ce94a125b8c31a4b20d81475601259dadee6d4",
-  "publishedAt": "2026-12-10T08:42:19.411Z",
-  "notes": "买票不再把人挪出快递出发国（noFly）：为了一单快递「飞最便宜国买票」会让 /courier/accept 必然失败（真机 #48255 实测 E_COURIER_ACCEPT_FAIL），现在快递路径一律人在哪就在哪买；跨市场搬货不受影响"
+  "bytes": 868069,
+  "sha256": "df6e173445799145847176b85916bfc070b1c2dc521665d15cdf2ba6dda195f2",
+  "publishedAt": "2026-12-10T09:36:44.501Z",
+  "notes": "自动循环加 30 秒看门狗（定时器静默消失时自动补启，带互斥避免双跑）+ 自家票口径：手上区间内票数 ≥ 段数、体力够、真实净值 > 0 时按「金币边际成本≈0」判 worth（真机 8/20 单卡在 pay 0.169 却按 Q3 市场价算成 0.043 而不接）"
 }
