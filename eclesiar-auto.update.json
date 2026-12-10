@@ -1,10 +1,9 @@
 {
-  "version": "0.6.58",
+  "version": "0.6.60",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 868069,
-  "sha256": "df6e173445799145847176b85916bfc070b1c2dc521665d15cdf2ba6dda195f2",
-  "publishedAt": "2026-12-10T09:36:44.501Z",
-  "notes": "自动循环加 30 秒看门狗（定时器静默消失时自动补启，带互斥避免双跑）+ 自家票口径：手上区间内票数 ≥ 段数、体力够、真实净值 > 0 时按「金币边际成本≈0」判 worth（真机 8/20 单卡在 pay 0.169 却按 Q3 市场价算成 0.043 而不接）"
+  "bytes": 869900,
+  "sha256": "bcc3fabfa6c130ab6b6ab71364e3a6a08b6e0458a0f1ef0e3c60fc4b4065f0ad",
+  "publishedAt": "2026-12-10T10:16:21.839Z"
 }
