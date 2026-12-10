@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.56
+// @version      0.6.58
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.56';
+  var VERSION = '0.6.58';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -1408,6 +1408,8 @@
       // 2026-12-06 Human：兑换码要在「账号选好国家进游戏」的第一时间去换，送的道具才趁早生效
       try { refreshLoc().then(function () { promoAutoOnce().catch(function () {}); }).catch(function () {}); } catch (e) { }
       try { if (goldModeOn()) { if (cfg.ui && cfg.ui.autoCourier === true) goldAutoStart('开机续跑'); else goldRunOnce().catch(function () { }); } } catch (e) { }
+      // 2026-12-10：不论这次开机有没有把循环拉起来，都挂上看门狗（它只在「该跑却没定时器」时才动手）
+      try { goldWatchStart(); } catch (e) { }
     }, 2500);
   }
 
@@ -5535,6 +5537,24 @@ function buildPurchaseRows(input) {
           worth = false;
           worthWhy = '体力不够走这单：Q' + (realQ || realQ) + ' × ' + legN + ' 段要 ' + energyNeed + ' 体力，现在只有 ' + eHave0;
         }
+        // 2026-12-10 真机 8/20 单时卡住：手上有奖励来的 Q5 票（0 体力）时，这单的金币边际成本≈0，
+        //   却仍按「全国 Q3 最低价」判 worth ⇒ pay 0.169 的单被算成 net 0.013 < 0.05 而不接，
+        //   结果就是「有空票也有任务，却一单不接」。规则：区间内现有票数 ≥ 段数、体力够、真实净值 > 0 时，
+        //   允许按「边际金币成本≈0」判 worth（三道闸已先跑过：真实净值≤0 / 体力不够 都不会走到这里）。
+        var ownTk = 0;
+        if (tkInv2) { parseTicketQs().forEach(function (q) { ownTk += Number(tkInv2[q] || 0); }); }
+        var ownCover = !!(legN && ownTk >= legN);
+        // 自家票会用哪一档：跟真正出门时同一个口径（区间顺序里第一档有货的），不能拿 Q1 当「最便宜」
+        var ownQ = null;
+        try { ownQ = ticketLegQ(tkInv2 || {}); } catch (e) { ownQ = null; }
+        var ownPct = (ownQ && TICKET_ENERGY_PCT[ownQ] != null) ? TICKET_ENERGY_PCT[ownQ] : null;
+        var ownEnergyNeed = (ownPct != null && maxE0 && legN) ? Math.round(ownPct * maxE0 * legN) : null;
+        var ownEnergyOk = (ownEnergyNeed == null || !eHave0) ? null : (eHave0 >= ownEnergyNeed);
+        if (!worth && ownCover && ownEnergyOk !== false && realNet != null && realNet > 0 && pay > 0.05) {
+          worth = true;
+          worthWhy = '自家票可覆盖 ' + legN + ' 段（区间内现有 ' + ownTk + ' 张，用 Q' + (ownQ || '?') + ' 需体力 '
+            + (ownEnergyNeed == null ? '未知' : ownEnergyNeed) + ' / 现有 ' + (eHave0 || '未知') + '）：金币边际成本≈0，净值按报酬 ' + fmtNum(pay) + ' G';
+        }
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
           tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: null,
           legN: legN, legDetail: legDetail, sameCountry: sameCountry, tkUnit: tkUnit, ticketCostGold: ticketCostGold,
@@ -5725,6 +5745,9 @@ function buildPurchaseRows(input) {
   // 2026-12-07 Human：快递开关打开后必须真的开始跑 —— 原来只有「算一次收益」和开机才跑，
   //   所以用户点开开关看起来毫无反应。现在：开＝立刻跑一单，之后每 goldEvery 秒再看一次；关＝停。
   var goldTimer = null;
+  // 2026-12-10：看门狗与「本轮正在跑」要互斥，否则看门狗补的那根定时器会和本轮 finally 里的那根并存，
+  //   两个 tick 同时跑同一批单（重复接单请求会被服务端拒，日志也会花）。
+  var goldTickRunning = false;
   function goldEveryMs() {
     var v = Number(cfg.ui && cfg.ui.goldEvery);
     if (!isFinite(v) || v < 30) v = 120;
@@ -5733,6 +5756,12 @@ function buildPurchaseRows(input) {
   function goldAutoTick() {
     goldTimer = null;
     Promise.resolve().then(async function () {
+      if (goldTickRunning) {      // 上一轮还没跑完：不并发，等下一轮
+        try { log('info', '赚金币', '上一轮还没跑完，这一轮跳过'); } catch (e0) { }
+        if (goldModeOn() && cfg.ui && cfg.ui.autoCourier === true) goldTimer = setTimeout(goldAutoTick, goldEveryMs());
+        return;
+      }
+      goldTickRunning = true;
       try {
         var wantRun = goldModeOn() && (cfg.ui && (cfg.ui.autoCourier === true)) && !AUTO.running;
         // 2026-12-08 任务驱动（questDriven 默认关）：任务要「配送」时，即使快递开关没开也跑一单，
@@ -5755,6 +5784,7 @@ function buildPurchaseRows(input) {
       } catch (e) {
         log('warn', '赚金币', '自动循环这一轮出错（继续等下一轮）：' + ((e && e.message) || e));
       } finally {
+        goldTickRunning = false;
         if (goldModeOn() && cfg.ui && cfg.ui.autoCourier === true) goldTimer = setTimeout(goldAutoTick, goldEveryMs());
       }
     });
@@ -5775,6 +5805,24 @@ function buildPurchaseRows(input) {
       if (goldTimer) { clearTimeout(goldTimer); goldTimer = null; log('info', '赚金币', '快递自动循环已停：' + (why || '关掉了')); }
       try { renderGoldSec(); } catch (e) { }
     } catch (e) { }
+  }
+  // 2026-12-10 真机：自动循环会静默死掉 —— 17:07 之后再没有一次 tick（60 秒观测 logBefore=120 / logAfter=120，
+  //   而 visibility=visible、cfg.ui.mode=gold、autoCourier=true 全部正常）。人开着页面离开时就没人会发现这件事。
+  //   30 秒看门狗：模式开 + 开关开 + 没有 timer 就补启，并留下 warn 便于事后对账。
+  var goldWatchdog = null;
+  function goldWatchStart() {
+    if (goldWatchdog) return;
+    goldWatchdog = setInterval(function () {
+      try {
+        if (goldTimer) return;                       // 定时器在，说明循环活着
+        if (goldTickRunning) return;                 // 本轮正在跑，等它自己的 finally 续上
+        if (!goldModeOn()) return;                   // 练级模式时不抢
+        if (AUTO.running) return;                    // 练级正在跑时不抢
+        if (!(cfg.ui && cfg.ui.autoCourier === true)) return;
+        goldTimer = setTimeout(goldAutoTick, 800);
+        log('warn', '赚金币', '看门狗：自动循环的定时器不在了，已补启（30 秒巡检）');
+      } catch (e) { }
+    }, 30000);
   }
   async function goldRunOnce() {
     // 2026-12-06 Human：两个模式二选一——练级模式正在跑时，赚金币功能不动手
@@ -13642,6 +13690,13 @@ var autoActivity = { tracked:false, at:0, ttlMs:30000, last:null, pings:0 };
       promo: { redeem: promoRedeem, ledger: promoLedger },
     country: { home: homeCountryId, set: setCountryById, has: hasCountry, opts: countryOptHtml, resolve: resolveCountry },
     mode: { gold: goldModeOn, set: setGoldMode, run: goldRunOnce, mine: minePlan, courier: courierScan, bulk: bulkTicketPlan, buyTickets: courierBuyTickets, promoAuto: promoAutoOnce, courierAccept: courierAccept, courierDeliver: courierDeliver, courierAbandon: courierAbandon, courierDoOne: courierDoOne, q3Low: q3MarketLow },
+    // 2026-12-10：自动循环看门狗的可验证面（killTimer 用来做「定时器静默消失」的负控）
+    goldWatch: {
+      on: function () { return !!goldWatchdog; },
+      timerAlive: function () { return !!goldTimer; },
+      killTimer: function () { if (goldTimer) { clearTimeout(goldTimer); goldTimer = null; return 'killed'; } return 'none'; },
+      start: function () { goldWatchStart(); return !!goldWatchdog; }
+    },
       antibot: { open: antibotOpen, post: antibotPost, heal: autoAntibotHeal },
     alert: { ack: alertAckStop, on: eclAlert406, off: eclAlert406Clear },
     price: { advice: priceAdvice, record: phRecord, median: phMedian, history: phLoad },
