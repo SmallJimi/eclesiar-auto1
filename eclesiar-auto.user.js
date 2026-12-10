@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.58
+// @version      0.6.60
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.58';
+  var VERSION = '0.6.60';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5146,6 +5146,17 @@ function buildPurchaseRows(input) {
         }
       } catch (e) { out.buyTicketsErr = String(e); }
     }
+    // 2026-12-10 真机 #48384：在出发国时上面那段「飞出发国」整段跳过，于是**没有票也照样接了单**，
+    //   接下之后才发现区间里没票 ⇒ E_COURIER_NO_TICKET_IN_RANGE，而服务端规则是
+    //   「An accepted mission stays until you deliver it.」——退不掉、送不出，单子死在 accepted 状态，
+    //   还得靠人工用 medic + Q1 票救回来。所以把「有没有票」的判据提到 accept 之前。
+    if (legQ0 == null) {
+      out.code = 'E_COURIER_NO_TICKET_PRECHECK';
+      out.note = '接单前先看票：你填的档位 ' + ticketRangeText() + ' 里一张可用票都没有（自动买票也没买到）——'
+        + '接了单就退不掉，所以先不接；去机票区买票或改设置里的档位';
+      log('warn', '赚金币', '快递 #' + id + ' 先不接：' + out.note);
+      return out;
+    }
     // 2026-12-10 真机：Q1 一段就吃 40% 体力（630 × 0.40 = 252），两段 504；以前这里只看票不看体力，
     //   于是会出现「接了单却飞不动」——接单会送票、退单有惩罚，所以体力闸必须卡在 accept 之前，落地前先判死。
     var ep0 = null;
@@ -5449,6 +5460,15 @@ function buildPurchaseRows(input) {
     try {
       var st = await apiRead('/courier/status');
       var mi = await apiRead('/courier/mission');
+      // 2026-12-10 真机：今天跑到 20/20 之后，每轮还在扫全球机票盘口（xm 53 国 + 国家表），纯浪费。
+      //   到达上限就直接短路，只留一句「等明天」，不再花任何盘口请求。
+      var lim0 = (mi && ((mi.data || mi).limits || {})) || {};
+      var today0 = Number(lim0.delivered_today || 0) || 0;
+      var perDay0 = Number(lim0.per_day || 20) || 20;
+      if (today0 >= perDay0) {
+        state.courier = { today: today0, limit: perDay0, rows: [], worthCount: 0, code: 'E_COURIER_DAILY_LIMIT' };
+        return { ok: false, code: 'E_COURIER_DAILY_LIMIT', today: today0, limit: perDay0, rows: [], worthCount: 0, note: '今日快递已满 ' + today0 + '/' + perDay0 + ' 单，明天再跑' };
+      }
       // 2026-12-06 真实形状（真机 /courier/mission）：data={enabled,state,limits:{delivered_today,per_day,declines_left},mission:{id,item:{id,quality,type,name},quantity,origin:{country_id,name},destination:{country_id,name},payment,ticket:{quality,gold},estimate:{cost_gold,profit_gold,unit_cc,gold_per_cc},can_accept}}
       var d = (mi && (mi.data || mi)) || {};
       var arr = d.missions || d.list || d.items || (Array.isArray(d) ? d : null);
@@ -5837,7 +5857,8 @@ function buildPurchaseRows(input) {
     var firstTk = null;
     (c.rows || []).forEach(function (r) { if (r.worth === true && firstTk == null && r.tkq) firstTk = r.tkq; });
     var bulk = needTrips ? await bulkTicketPlan(needTrips, firstTk) : { ok: false, code: 'E_TICKET_NO_NEED' };
-    log('info', '赚金币', '快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单' + (needTrips === 0 ? '（每单净值都不够，这轮不接）' : '')) : ('读不到（' + c.code + '）'))
+    log('info', '赚金币', '快递：' + (c.ok ? (c.today + '/' + c.limit + ' 单，值得做 ' + needTrips + ' 单' + (needTrips === 0 ? '（每单净值都不够，这轮不接）' : ''))
+      : (c.code === 'E_COURIER_DAILY_LIMIT' ? ('今日 ' + c.today + '/' + c.limit + ' 单已达上限，等明天（这一轮不扫票、不接单）') : ('读不到（' + c.code + '）')))
       + (bulk.ok ? ('；要买 ' + bulk.q + ' 档机票 ' + bulk.need + ' 张，最便宜在 ' + bulk.country + '（' + fmtNum(bulk.unitGold) + ' G/张）') : ''));
     // 快递开关开着 + 今日没到上限 → 真做一单（接单 → 飞交货地 → 交货）
     var didOne = null;
