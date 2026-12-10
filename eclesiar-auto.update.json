@@ -1,9 +1,9 @@
 {
-  "version": "0.6.61",
+  "version": "0.6.62",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 870588,
-  "sha256": "d66e01e071ab1c91f6b1b6099d53c0b6717abb244dfd3fa5f268ac4413675c12",
-  "publishedAt": "2026-12-10T10:19:43.275Z"
+  "bytes": 871453,
+  "sha256": "834c6d85d045df749c73ba034c9f614a74f3b5e274ce6830924b7ab877fbdd99",
+  "publishedAt": "2026-12-10T10:24:13.627Z"
 }
