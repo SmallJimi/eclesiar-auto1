@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.54
+// @version      0.6.55
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.54';
+  var VERSION = '0.6.55';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5144,6 +5144,22 @@ function buildPurchaseRows(input) {
         }
       } catch (e) { out.buyTicketsErr = String(e); }
     }
+    // 2026-12-10 真机：Q1 一段就吃 40% 体力（630 × 0.40 = 252），两段 504；以前这里只看票不看体力，
+    //   于是会出现「接了单却飞不动」——接单会送票、退单有惩罚，所以体力闸必须卡在 accept 之前，落地前先判死。
+    var ep0 = null;
+    try { ep0 = await probe(); } catch (e) { ep0 = null; }
+    var eMax0 = ep0 ? Number(ep0.maxEnergy) : 0;
+    var eHaveNow = ep0 ? Number(ep0.energy) : null;
+    var pctLeg = (legQ0 != null && TICKET_ENERGY_PCT[legQ0] != null) ? TICKET_ENERGY_PCT[legQ0] : null;
+    var legsNeed = (originId0 && originRegion && hereId0 !== originId0) ? 2 : 1;
+    var perLegE = (pctLeg != null && eMax0 > 0) ? Math.round(pctLeg * eMax0) : null;
+    if (perLegE != null && eHaveNow != null && eHaveNow < perLegE * legsNeed) {
+      out.code = 'E_COURIER_NO_ENERGY';
+      out.note = '体力不够走完这单：Q' + legQ0 + ' 每段要 ' + perLegE + '（' + Math.round(pctLeg * 100) + '% × ' + eMax0 + '），' +
+        legsNeed + ' 段共 ' + (perLegE * legsNeed) + '，现在只有 ' + eHaveNow + '；先攒体力/吃面包，别接了单又交不了';
+      log('warn', '赚金币', '快递 #' + id + ' 先不接：' + out.note);
+      return out;
+    }
     if (originId0 && originRegion && hereId0 !== originId0) {
       try {
         if (legQ0 == null) {
@@ -5507,10 +5523,23 @@ function buildPurchaseRows(input) {
           worth = false;
           worthWhy = '真实净值 ' + fmtNum(realNet) + ' G ≤ 0：两段实付票+耗能 ' + fmtNum(realCost) + ' G > 报酬 ' + fmtNum(pay) + ' G';
         }
+        // 2026-12-10 真机：体力也是一道门。Q1 一段就吃 40% 体力（630 × 0.40 = 252），两段 504；
+        //   以前这张表完全不看体力（ourEnergy 恒 0），于是「有钱赚」的单可能根本飞不动。这里按实际要用的
+        //   票档 × 段数算出需要多少体力，读数够不够如实标出来；不够就不 worthy（只堵不松，读数缺失不下结论）。
+        var maxE0 = Number((state.snapshot && state.snapshot.maxEnergy) || 0) || null;
+        var eHave0 = Number((state.snapshot && state.snapshot.energy) || 0) || 0;
+        var pctReal = (realQ && TICKET_ENERGY_PCT[realQ] != null) ? TICKET_ENERGY_PCT[realQ] : null;
+        var energyNeed = (pctReal != null && maxE0 && legN) ? Math.round(pctReal * maxE0 * legN) : null;
+        var energyOk = (energyNeed == null || !eHave0) ? null : (eHave0 >= energyNeed);
+        if (worth && energyOk === false) {
+          worth = false;
+          worthWhy = '体力不够走这单：Q' + (realQ || realQ) + ' × ' + legN + ' 段要 ' + energyNeed + ' 体力，现在只有 ' + eHave0;
+        }
         rows.push({ id: m.id, pay: pay, cargoGold: cargoGold, tkq: tkq, tkGold: tkGold, profitGold: profitGold,
           tkPart: tkPart, ourTk: ourTk, ourEnergy: ourEnergy, tkDiff: null,
           legN: legN, legDetail: legDetail, sameCountry: sameCountry, tkUnit: tkUnit, ticketCostGold: ticketCostGold,
           realCost: realCost, realNet: realNet, realErr: realErr, realQ: realQ,
+          energyNeed: energyNeed, energyHave: eHave0 || null, energyOk: energyOk,
           q3Country: (q3 && q3.country) || null, q3Supply: (q3 && q3.supply) || 0, _legQ: 0,
           originGold: (needFlyOrigin ? tkUnit : 0), destGold: (needFlyDest ? tkUnit : 0), destQ: 3, destStock: false, dbgOriginId: originId, dbgDestId: destId, dbgHereId: hereId, dbgNeedFly: needFly, haveGrantQ: haveGrantQ, cheapQ: cheapQ,
           ourTripGold: ourTrip, tripErr: tripErr, costKnown: costKnown, ticketGranted: tkq || null, cargoTkQ: cargoTkQ, originId: originId, originName: (m.origin && m.origin.name) || '',
@@ -9879,6 +9908,7 @@ function buildPurchaseRows(input) {
     E_BREAD_NO_EDIBLE_IN_RANGE: ['设置里那几档面包库存都是 0', '放宽「吃面包顺序」的档位，或在「购买用来吃的面包」里换档'],
     E_BREAD_GAP_TOO_SMALL: ['体力缺口太小，按规则不值得吃一口', '正常现象：等体力掉下去自然会吃；想更积极就把「吃面包顺序」往下放'],
     E_MAX_LEVEL: ['到等级上限了，服务端不再给经验', '不是故障，可以停在这里；等上限放开或换号'],
+    E_COURIER_NO_ENERGY: ['体力不够走完这单快递，接单之前就停了', '先攒体力或吃面包（Q1 每段要 40% 上限体力）；也可以把机票档位换成更高档（更省体力，费钱）'],
     E_NO_ENERGY_SERVER: ['服务端说「您没有足够的能量来执行此操作」：这一轮补给没跟上（面包吃完/没买到/次数用完），不是断网', '看上面「补给/补货」那几行：买面包被拒的原因是什么（币不够、P2 闸门、市场没货）；改好再点「开始」，或等食物次数自然恢复'],
     E_NET_ERROR: ['网络/代理断了，请求没到服务器', '检查 VPN/代理通不通，刷新页面再点「开始」'],
     E_MASTER_OFF: ['总开关还没打开：脚本自己把关，一个请求都不发（跟 VPN/网络没关系）', '先把面板顶上的「全自动」总开关拨开，再点「开始」'],
