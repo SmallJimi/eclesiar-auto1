@@ -1,9 +1,10 @@
 {
-  "version": "0.6.50",
+  "version": "0.6.51",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 855647,
-  "sha256": "065f9290cab990af738f28bc3ac2c5bb01c7eab8c0e6b7d35553ff42e30b29ce",
-  "publishedAt": "2026-12-10T06:38:12.521Z"
+  "bytes": 857724,
+  "sha256": "24aebf5416ce97cc824dc86bc75ab0661d9dc8875c70db6d52c26fd6a9d6e268",
+  "publishedAt": "2026-12-10T06:49:13.988Z",
+  "notes": "缺货全球采购：按性价比选国（本国同过闸门）+ 禁运国家实测拉黑 6 小时"
 }
