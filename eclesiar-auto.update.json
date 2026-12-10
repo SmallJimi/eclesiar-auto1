@@ -1,10 +1,10 @@
 {
-  "version": "0.6.52",
+  "version": "0.6.54",
   "name": "eclesiar-auto",
   "filename": "eclesiar-auto.user.js",
   "url": "https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js",
-  "bytes": 858913,
-  "sha256": "3bb374520fd451df66eb73fe3b69c41f126bd0cba47a967c2310cd478438de50",
-  "publishedAt": "2026-12-10T07:20:46.219Z",
-  "notes": "政治禁令按「所属国×目标国」配对记 7 天（本国=买货位置，国籍=禁令关系）"
+  "bytes": 860669,
+  "sha256": "a68f94e4fd9ce19068fd7e3cc70c2d22f7d924f9d939ec207a2dd381404c0bf6",
+  "publishedAt": "2026-12-10T07:49:46.861Z",
+  "notes": "体力折算修好（SELL 侧拿不到汇率导致 energyGold 恒 0 ⇒ Q1 的 40% 体力被当免费）+ worth 加「真实净值为负就不接」的安全闸"
 }
