@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.51
+// @version      0.6.52
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.51';
+  var VERSION = '0.6.52';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -1064,6 +1064,10 @@
       }
     }
     if (data.username) state.username = data.username;
+    // 2026-12-10：所属国（国籍）单独记一份 —— 政治禁令是「所属国 × 目标国」的配对关系，
+    //   买货的「本国」看的是人当前在哪，两者不能混用（真机上飞过之后就不一样了）。
+    if (data.nationality && data.nationality.id) state.natId = Number(data.nationality.id);
+    if (data.beginner_role) state.beginnerRole = String(data.beginner_role);
     return data;
   }
 
@@ -3906,15 +3910,24 @@ function buildPurchaseRows(input) {
     scanConcurrency: 6,
     maxBuysPerFly: 20,      // 一趟最多下 20 张 offer（防手滑扫光整段、也防把价格买上去）
     fxMaxTiers: 8,           // 换汇最多吃 8 档
-    // 2026-12-10 真机踩到：排名第一便宜的 Russia 有**禁运**（下单回包 reason「There is an active embargo
-    //   blocking this action.」），机票+换汇已经花掉了，一件都买不到。禁运是事件态的、API 也没提供只读判据
-    //   （market/get 只给 offers + canBuy，而 canBuy=false 对所有「非当前所在国」恒成立，不能当禁运用），
-    //   所以只能实测踩到后拉黑一段时间，避免下一次再白飞。
-    embargoTtlMs: 6 * 3600 * 1000
+    // 2026-12-10 真机踩到 + 用户说明定性：这是**政治禁令**（玩家所属国与该国之间的禁令），
+    //   属结构性关系、不是短暂事件：Russia 排名第一便宜，飞过去下单被服务端拒
+    //   （reason「There is an active embargo blocking this action.」），机票+换汇全白花。
+    //   API 没有只读判据（/countries 只有 laws/ideology_share，market/get 只给 offers + canBuy，
+    //   而 canBuy=false 对所有「非当前所在国」恒成立，不能当禁运用），所以只能实测踩到后按
+    //   「所属国 × 目标国」配对记下来（政治关系会变，7 天后再试一次；一次失败下单本身不花钱）。
+    embargoTtlMs: 7 * 24 * 3600 * 1000
   };
+  // 所属国：买货只看「人当前在哪」，但禁运看的是**国籍**（/account/getuser 的 nationality.id）
+  function natIdOf() {
+    var n = Number(state.natId || 0);
+    if (n > 0) return n;
+    try { var li = locInfo() || {}; if (li.countryId) return Number(li.countryId); } catch (e) { }
+    return Number((state.snapshot && state.snapshot.countryId) || 0);
+  }
   function buyBlockedGet() {
     try {
-      var o = JSON.parse(localStorage.getItem(keyFor('buyBlocked')) || '{}') || {};
+      var o = JSON.parse(localStorage.getItem(keyFor('buyEmbargo')) || '{}') || {};
       var now = Date.now(), k;
       for (k in o) { if (o.hasOwnProperty(k) && !(Number(o[k]) > now)) delete o[k]; }
       return o;
@@ -3923,8 +3936,8 @@ function buildPurchaseRows(input) {
   function buyBlockedSet(cid, ms) {
     try {
       var o = buyBlockedGet();
-      o[String(cid)] = Date.now() + (Number(ms) || BUY_GLOBAL.embargoTtlMs);
-      localStorage.setItem(keyFor('buyBlocked'), JSON.stringify(o));
+      o[natIdOf() + '|' + String(cid)] = Date.now() + (Number(ms) || BUY_GLOBAL.embargoTtlMs);
+      localStorage.setItem(keyFor('buyEmbargo'), JSON.stringify(o));
       return true;
     } catch (e) { return false; }
   }
@@ -4167,7 +4180,7 @@ function buildPurchaseRows(input) {
     var pick = null, pickPartial = null, pickWhy = '', skipLog = [];
     for (var m = 0; m < rows.length; m++) {
       var r = rows[m];
-      if (r && r.blocked) { skipLog.push(r.name + ' 禁运(实测拉黑中)'); continue; }
+      if (r && r.blocked) { skipLog.push(r.name + ' 政治禁令(所属国→该国，已记 7 天)'); continue; }
       if (!pickPartial && r.itemFilled > 0) pickPartial = r;
       if (!(r.itemFilled >= need)) { skipLog.push(r.name + ' 供量不足 ' + r.itemFilled + '<' + need); continue; }
       if (!r.fxOk) { skipLog.push(r.name + ' 换汇凑不满'); continue; }
@@ -4225,7 +4238,7 @@ function buildPurchaseRows(input) {
           affordable: total == null || gold == null ? null : gold >= total,
           perUnitGold: (total != null && ic.filled > 0) ? (total / ic.filled) : null,
           tripGold: tripGold,
-          blocked: !!blockedMap[String(c.id)]
+          blocked: !!blockedMap[String(natIdOf()) + '|' + String(c.id)]
         };
     }
     for (var i = 0; i < cs.length; i += BUY_GLOBAL.scanConcurrency) {
@@ -4394,7 +4407,8 @@ function buildPurchaseRows(input) {
       out.ok = false;
       out.code = 'E_BUY_EMBARGO';
       out.bought = buy.done;
-      out.note = (scan.buyLocal ? '就地买 ' + c.name : '飞 ' + c.name) + '：下单被禁运拦下（机票/换汇已花掉），已拉黑 6 小时不再飞';
+      out.note = (scan.buyLocal ? '就地买 ' + c.name : '飞 ' + c.name) + '：下单被政治禁令拦下（所属国 '
+        + (state.natId || '?') + ' → ' + c.name + '，机票/换汇已花掉），已按该配对记 7 天不再飞';
       log('warn', 'BUY', '全球采购：' + out.note);
       return out;
     }
