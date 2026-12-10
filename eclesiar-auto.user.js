@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Eclesiar全自动助手
 // @namespace    https://kk.local/userscript/eclesiar-auto
-// @version      0.6.55
+// @version      0.6.56
 // @updateURL    https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
 // @supportURL   https://raw.githubusercontent.com/SmallJimi/eclesiar-auto1/main/eclesiar-auto.user.js
@@ -43,7 +43,7 @@
   // ── 在线更新：点过「更新」之后，下一个挂载优先跑下载下来的新源码 ────────────────
   //   为什么放在「单实例守卫」之前：新源码自己也带守卫，如果先让旧版 booted=1，
   //   新版的 IIFE 会立刻 return（实测就是这样白跑一趟），且单实例锁也被旧版占着。
-  var VERSION = '0.6.55';
+  var VERSION = '0.6.56';
   var PATCH_KEY = 'ecl:v1:patch';
   function readPatch() {
     try {
@@ -5135,7 +5135,7 @@ function buildPurchaseRows(input) {
     // 2026-12-08 用户口径：区间里没票 → 先去买（全球比价，同上「自动买机票」开关），买到了再接着飞。
     if (legQ0 == null && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoBuyTicket === true) {
       try {
-        var bt0 = await courierBuyTickets(2, tkq0 || null, { destCountry: Number((mm.destination && mm.destination.country_id) || 0) || null });
+        var bt0 = await courierBuyTickets(2, tkq0 || null, { destCountry: Number((mm.destination && mm.destination.country_id) || 0) || null, noFly: true });
         out.buyTickets = bt0;
         if (bt0 && bt0.ok) {
           invMap0 = await ticketInvCount(true);
@@ -5667,7 +5667,11 @@ function buildPurchaseRows(input) {
     // 2026-12-08 Human 第 2 条：「可以更激进，有一张也飞，没必要一定要两张，因为我是为了训练获取更多经验，
     //   而关键的点是训练不需要再本国，在哪都可以训练。」⇒ 手上只要还有 1 张区间内的票就敢飞过去买
     //   （飞过去烧掉那张，到了最便宜的地方立刻补足）。
-    if (here != null && plan.countryId != null && String(plan.countryId) !== String(here) && spare >= 1) {
+    // 2026-12-10 真机 #48255：为了一单快递买票时，「飞到最便宜的国家再买」会把人挪出任务出发国，
+    //   紧接着的 /courier/accept 必然失败（can no longer be accepted）——省下的几分钱换一张废票。
+    //   快递路径一律带 noFly：人在哪就在哪买（贵一点但可执行）；跨市场搬货（P0）不受影响。
+    var noFly = !!(opts && opts.noFly);
+    if (!noFly && here != null && plan.countryId != null && String(plan.countryId) !== String(here) && spare >= 1) {
       var fq = ticketLegQ(invMap || {});
       if (fq != null) {
         try {
@@ -5794,7 +5798,7 @@ function buildPurchaseRows(input) {
     var haveTk = 0;
     try { var hm0 = await ticketInvCount(true); parseTicketQs().forEach(function (q) { haveTk += Number(hm0[q] || 0); }); } catch (e) { haveTk = 0; }
     if (needTrips > 0 && haveTk <= 0 && cfg.p1 && cfg.p1.bread && cfg.p1.bread.autoBuyTicket === true) {
-      try { boughtTk = await courierBuyTickets(needTrips, firstTk); } catch (e) { boughtTk = { ok: false, code: 'E_TICKET_BUY_ERR', note: String((e && e.message) || e) }; }
+      try { boughtTk = await courierBuyTickets(needTrips, firstTk, { noFly: true }); } catch (e) { boughtTk = { ok: false, code: 'E_TICKET_BUY_ERR', note: String((e && e.message) || e) }; }
     }
     if ((cfg.ui && cfg.ui.autoCourier === true) && c.ok && needTrips > 0) {
       var bestC = null;
